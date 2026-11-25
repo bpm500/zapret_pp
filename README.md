@@ -26,6 +26,14 @@
 
 ---
 
+> [!TIP]
+> ### 💎 Поддержать автора (Crypto / Tonkeeper)
+>
+> **TON (TON / GRAM, сеть TON — отправляйте только TON (GRAM) и токены в сети TON):** `UQBbcN8eqZB1XBLauhNA98M8EU7BiS65La36vq4ejj6RYBN9`  
+> **TRON (TRX / TRC20, сеть TRON — отправляйте только TRON (TRX) и токены в сети TRON):** `TQnEJt8Djmk8NGnkN5frHdF34Hh3Fz4Tyx`  
+> **Ethereum (ETH, сеть Ethereum — отправляйте только ETH и токены в сети Ethereum):** `0x83f4BaEbd284D4d29210Ca5Eb927d68012e8612B`  
+> **BSC (BNB, сеть BSC — отправляйте только BSC (BNB) и токены в сети BSC):** `0x83f4BaEbd284D4d29210Ca5Eb927d68012e8612B`
+
 ## ⚡ Что такое zapret++?
 
 **zapret++** — это современная GUI-обёртка для [zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) и [tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy), которая превращает запуск `.bat` файлов и прокси в стильный минималистичный интерфейс. Помимо запуска готовых конфигов, программа умеет **сама генерировать и подбирать рабочие стратегии обхода DPI**, предоставляет встроенный WebSocket мост для Telegram, гибкую кастомизацию внешнего вида и автоматическое обновление.
