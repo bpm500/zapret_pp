@@ -1,8 +1,34 @@
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+*.pyd
+
+# Testing / Scratch
+scratch/
+test_*.py
+*.tmp
+*.bak
+*.log
+
+# PyInstaller / Build
 build/
 dist/
-*.spec.bak
-zapret_settings.json
-venv/
+*.exe
+
+# Environments
 .venv/
+venv/
+ENV/
+env/
+
+# IDE / Editor
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+Thumbs.db
+Desktop.ini
+

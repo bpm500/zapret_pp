@@ -31,7 +31,6 @@ from proxy.config import (
     proxy_config,
     start_cfproxy_domain_refresh,
 )
-from proxy.tg_ws_proxy import _run
 from proxy.utils import DomainCensorFilter, create_ssl_context
 
 log = logging.getLogger("tg-ws-proxy")
@@ -350,6 +349,7 @@ class TgProxyManager:
                 ready_ev.set()
 
                 try:
+                    from proxy.tg_ws_proxy import _run
                     loop.run_until_complete(_run(stop_event=stop_ev))
                 except Exception as exc:
                     diag = diagnose_listen_error(exc)

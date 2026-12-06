@@ -4,6 +4,7 @@ Fork of ZapretTester | Minimalist B&W UI
 """
 from collections import Counter
 import ctypes
+import gc
 import json
 import os
 import queue
@@ -32,6 +33,7 @@ from PyQt6.QtGui import (
     QFont,
     QIcon,
     QImage,
+    QImageReader,
     QMovie,
     QPainter,
     QPalette,
@@ -88,7 +90,7 @@ from tg_proxy_service import (
 # ══════════════════════════════════════════════════════════════════
 
 APP_NAME = "zapret++"
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 WINDOW_W, WINDOW_H = 800, 600  # 4:3
 
 # ══════════════════════════════════════════════════════════════════
@@ -134,12 +136,16 @@ def apply_dark_titlebar(hwnd: int, dark: bool = True):
 # ── winws management ─────────────────────────────────────────────
 
 def _run_bat_admin(bat_path: Path):
-    """Run a .bat file hidden, then hide winws windows."""
+    """Run a .bat file hidden, then hide winws / winws2 windows."""
+    if _detect_zapret_engine(bat_path.parent) == 2:
+        _ensure_zapret2_user_lists(bat_path.parent)
     path_str = str(bat_path.resolve())
     work_dir = str(bat_path.parent.resolve())
     cmd = f'cmd.exe /c "{path_str}"'
+    env = os.environ.copy()
+    env["NO_UPDATE_CHECK"] = "1"
     subprocess.Popen(
-        cmd, cwd=work_dir, shell=True,
+        cmd, cwd=work_dir, shell=True, env=env,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
     def _hide_after_start():
@@ -347,17 +353,171 @@ def _open_connection(host: str, port: int, timeout: float, port_pool=None):
     raise last_exc
 
 
-def _find_winws_exe(zapret_dir: Path):
-    for p in (zapret_dir / "bin" / "winws.exe", zapret_dir / "winws.exe"):
+def _find_winws_exe(zapret_dir: Path) -> Path | None:
+    """Locate winws2.exe (preferred for zapret2) or winws.exe (zapret1)."""
+    for p in (
+        zapret_dir / "bin" / "winws2.exe",
+        zapret_dir / "winws2.exe",
+        zapret_dir / "bin" / "winws.exe",
+        zapret_dir / "winws.exe",
+    ):
         if p.exists():
             return p
     return None
+
+
+def _detect_zapret_engine(zapret_dir: Path) -> int:
+    """Return 2 if directory uses zapret2 (winws2.exe), otherwise 1 (winws.exe)."""
+    if not zapret_dir or not zapret_dir.exists():
+        return 1
+    exe = _find_winws_exe(zapret_dir)
+    if exe is not None:
+        return 2 if "winws2" in exe.name.lower() else 1
+    if (zapret_dir / "lua" / "zapret-lib.lua").exists():
+        return 2
+    return 1
+
+
+def _ensure_zapret2_user_lists(zapret_dir: Path) -> None:
+    """Ensure user list files required by zapret2 .bat profiles exist (matches service.bat load_user_lists)."""
+    lists_dir = zapret_dir / "lists"
+    if not lists_dir.exists():
+        return
+    defaults = {
+        "ipset-exclude-user.txt": "203.0.113.113/32\n",
+        "list-general-user.txt": "# Never leave this file empty\ndomain.example.abc\n",
+        "list-exclude-user.txt": "domain.example.abc\n",
+    }
+    for fname, content in defaults.items():
+        fpath = lists_dir / fname
+        if not fpath.exists():
+            try:
+                fpath.write_text(content, encoding="utf-8")
+            except Exception:
+                pass
+
+
+def _read_game_filter_vars(zapret_dir: Path) -> dict[str, str]:
+    """Read GameFilter, GameFilterTCP, GameFilterUDP identically to zapret2 service.bat."""
+    flag = zapret_dir / "utils" / "game_filter.enabled"
+    mode = "disabled"
+    tcp_range = "1024-65535"
+    udp_range = "1024-65535"
+
+    def _valid_range(val: str) -> bool:
+        val = val.replace(" ", "")
+        if not val:
+            return False
+        for part in val.split(","):
+            m = re.match(r"^([1-9]\d*)(?:-([1-9]\d*))?$", part)
+            if not m:
+                return False
+            s = int(m.group(1))
+            e = int(m.group(2)) if m.group(2) else s
+            if s > 65535 or e > 65535 or s > e:
+                return False
+        return True
+
+    if flag.exists():
+        try:
+            for line in flag.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                low = line.lower()
+                if low == "enabled" or low == "all":
+                    mode = "all"
+                elif low in ("tcp", "udp"):
+                    mode = low
+                elif "=" in line:
+                    k, v = line.split("=", 1)
+                    k_low = k.strip().lower()
+                    v_clean = v.strip()
+                    if k_low == "mode":
+                        mode = v_clean.lower()
+                    elif k_low == "tcp" and _valid_range(v_clean):
+                        tcp_range = v_clean.replace(" ", "")
+                    elif k_low == "udp" and _valid_range(v_clean):
+                        udp_range = v_clean.replace(" ", "")
+        except Exception:
+            pass
+
+    if mode == "all":
+        return {"gamefilter": tcp_range, "gamefiltertcp": tcp_range, "gamefilterudp": udp_range}
+    if mode == "tcp":
+        return {"gamefilter": tcp_range, "gamefiltertcp": tcp_range, "gamefilterudp": "12"}
+    if mode == "udp":
+        return {"gamefilter": udp_range, "gamefiltertcp": "12", "gamefilterudp": udp_range}
+    return {"gamefilter": "12", "gamefiltertcp": "12", "gamefilterudp": "12"}
+
+
+def _read_youtube_ws_vars(zapret_dir: Path) -> dict[str, str]:
+    """Read YoutubeWSOptions and YoutubeWSProfile identically to zapret2 service.bat."""
+    ws_file = zapret_dir / "utils" / "youtube_ws.enabled"
+    requested_mode = "ws-disorder"
+    if ws_file.exists():
+        requested_mode = ""
+        try:
+            for line in ws_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                m = re.match(r"(?i)^\s*mode=([a-z][a-z0-9-]*)\s*$", line)
+                if m:
+                    requested_mode = m.group(1).lower()
+                    break
+        except Exception:
+            pass
+
+    modes = {
+        "disabled": ("", ""),
+        "ws-fake": (
+            "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 "
+            "--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+            "--blob=gz:0x00000000",
+        ),
+        "ws-disorder": (
+            "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero",
+            "",
+        ),
+        "ws-disorder2": (
+            "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+            "",
+        ),
+    }
+
+    if requested_mode in modes:
+        mode = requested_mode
+    else:
+        mode = "disabled"
+
+    if mode == "disabled":
+        return {"youtubewsoptions": "", "youtubewsprofile": ""}
+
+    actions, extra = modes[mode]
+    lua_dir = str((zapret_dir / "lua").resolve()) + "\\"
+    if not (zapret_dir / "lua" / "wssize-compensate.lua").exists():
+        return {"youtubewsoptions": "", "youtubewsprofile": ""}
+
+    options = (
+        f'--wf-tcp-empty=1 --ipcache-hostname=1 '
+        f'--lua-init=@"{lua_dir}wssize-compensate.lua" '
+        f'--lua-init=@"{lua_dir}wssize-retry.lua"'
+    )
+    if extra:
+        options = f"{options} {extra}"
+
+    profile = (
+        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com "
+        "--payload=all --in-range=-s1 --lua-desync=wssize_first_retry "
+        "--lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 "
+        f"--payload=tls_client_hello {actions} --new"
+    )
+    return {"youtubewsoptions": options, "youtubewsprofile": profile}
 
 
 def _winws_supports_wf_raw(exe: Path) -> bool:
     try:
         r = subprocess.run(
             [str(exe), "--help"], capture_output=True, timeout=8,
+            cwd=str(exe.parent),
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
         return "--wf-raw" in (r.stdout + r.stderr).decode("utf-8", "ignore")
@@ -387,19 +547,23 @@ def _tokenize_cmdline(s: str) -> list:
 
 def _parse_bat_winws_args(bat_path: Path):
     """
-    Достаёт аргументы winws из .bat (с раскрытием %BIN%, %LISTS%, %~dp0, set-переменных)
-    и вырезает все --wf-* (фильтр WinDivert подставим свой).
-    Возвращает list[str] или None, если bat нетипичный (тогда тест пойдёт старым способом).
+    Достаёт аргументы winws / winws2 из .bat (с раскрытием %BIN%, %LISTS%, %LUA%,
+    %~dp0, %GameFilter*%, %YoutubeWS*%, set-переменных) и вырезает все --wf-*.
+    Возвращает list[str] или None, если bat нетипичный.
     """
     try:
         text = bat_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return None
 
-    text = re.sub(r"\^[ \t]*\r?\n", " ", text)          # склейка строк с ^
-    bat_dir = str(bat_path.parent.resolve()) + "\\"
-    env: dict = {}
-    cmd_lines: list = []
+    # Склейка строк с ^ (в т.ч. если после ^ идут пустые строки, как в zapret2 .bat)
+    text = re.sub(r"\^(?:[ \t]*\r?\n)+", " ", text)
+    zapret_dir = bat_path.parent
+    bat_dir = str(zapret_dir.resolve()) + "\\"
+    env: dict[str, str] = {}
+    env.update(_read_game_filter_vars(zapret_dir))
+    env.update(_read_youtube_ws_vars(zapret_dir))
+    cmd_lines: list[str] = []
 
     for line in text.splitlines():
         s = line.strip()
@@ -410,16 +574,17 @@ def _parse_bat_winws_args(bat_path: Path):
         if m:
             env[m.group(1).lower()] = m.group(2)
             continue
-        if "winws.exe" in low:
-            rest = s[low.index("winws.exe") + len("winws.exe"):]
-            if " --" in rest:
-                cmd_lines.append(rest.lstrip('"'))
+        m_exe = re.search(r'(?i)winws2?\.exe"?\s+(.*)$', s)
+        if m_exe:
+            rest = m_exe.group(1)
+            if " --" in rest or rest.startswith("--"):
+                cmd_lines.append(rest)
 
-    if len(cmd_lines) != 1:        # 0 или несколько winws в одном bat — не поддерживаем
+    if len(cmd_lines) != 1:
         return None
 
     def expand(t: str):
-        for _ in range(6):
+        for _ in range(8):
             t = t.replace("%~dp0", bat_dir).replace("%~n0", bat_path.stem)
 
             def rep(m):
@@ -430,6 +595,8 @@ def _parse_bat_winws_args(bat_path: Path):
                     return bat_dir + "bin\\"
                 if name == "lists":
                     return bat_dir + "lists\\"
+                if name == "lua":
+                    return bat_dir + "lua\\"
                 if name.startswith("gamefilter"):
                     return "12"
                 raise KeyError(name)
@@ -458,10 +625,13 @@ def _iso_filter(lo: int, hi: int) -> str:
 
 
 class _IsolatedWinws:
-    """Один процесс winws со своим фильтром; убивается только он сам."""
+    """Один процесс winws / winws2 со своим фильтром; убивается только он сам."""
 
     def __init__(self, exe: Path, cwd: Path, args: list, port_range: tuple):
-        self.cmd = [str(exe), f"--wf-raw={_iso_filter(*port_range)}"] + args
+        wf_args = [f"--wf-raw={_iso_filter(*port_range)}"]
+        if "winws2" in exe.name.lower():
+            wf_args.append("--wf-dup-check=0")
+        self.cmd = [str(exe)] + wf_args + args
         self.cwd = str(cwd)
         self.proc = None
 
@@ -497,6 +667,8 @@ def _test_bat_isolated(bat_path: Path, exe: Path, pool: _PortPool, services: lis
     Возвращает (state, results): state ∈ ok | unparsable | start_failed | stopped,
     results = [(svc, ok, latency_ms, ip), ...]
     """
+    if "winws2" in exe.name.lower():
+        _ensure_zapret2_user_lists(bat_path.parent)
     args = _parse_bat_winws_args(bat_path)
     if args is None:
         return "unparsable", []
@@ -1122,9 +1294,6 @@ QColorDialog QDialogButtonBox QPushButton:default:hover {{
 }}
 """
 
-
-STYLE = build_stylesheet("#0a0a0a", "#ffffff", "#e0e0e0")
-
 # ══════════════════════════════════════════════════════════════════
 #  WALLPAPER WIDGET (Image / GIF / Video background)
 # ══════════════════════════════════════════════════════════════════
@@ -1138,10 +1307,14 @@ class WallpaperWidget(QWidget):
         super().__init__(parent)
         self._color1 = color1
         self._current_pixmap: QPixmap | None = None
+        self._cached_scaled: QPixmap | None = None
+        self._cached_size: QSize | None = None
+        self._cached_pos: tuple[int, int] = (0, 0)
         self._wallpaper_path: Path | None = None
         self._movie: QMovie | None = None
         self._player: "QMediaPlayer | None" = None
         self._sink: "QVideoSink | None" = None
+        self._is_paused: bool = False
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAutoFillBackground(False)
 
@@ -1149,10 +1322,55 @@ class WallpaperWidget(QWidget):
         self._color1 = color
         self.update()
 
+    def pause_playback(self):
+        """Pause GIF or video playback when window is minimized, hidden or in tray."""
+        self._is_paused = True
+        if self._movie and self._movie.state() == QMovie.MovieState.Running:
+            try:
+                self._movie.setPaused(True)
+            except Exception:
+                pass
+        if self._player and HAS_MULTIMEDIA:
+            try:
+                if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                    self._player.pause()
+            except Exception:
+                pass
+
+    def resume_playback(self):
+        """Resume GIF or video playback when window is restored and visible."""
+        self._is_paused = False
+        if not self.isVisible():
+            return
+        win = self.window()
+        if win and win.isMinimized():
+            return
+
+        if self._movie:
+            try:
+                if self._movie.state() == QMovie.MovieState.Paused:
+                    self._movie.setPaused(False)
+                elif self._movie.state() == QMovie.MovieState.NotRunning:
+                    self._movie.start()
+            except Exception:
+                pass
+
+        if self._player and HAS_MULTIMEDIA and self._wallpaper_path:
+            try:
+                if self._player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                    self._player.play()
+            except Exception:
+                pass
+
     def clear_wallpaper(self):
+        self._is_paused = False
         if self._movie:
             try:
                 self._movie.stop()
+                self._movie.frameChanged.disconnect(self._on_movie_frame)
+            except Exception:
+                pass
+            try:
                 self._movie.deleteLater()
             except Exception:
                 pass
@@ -1164,10 +1382,28 @@ class WallpaperWidget(QWidget):
                 self._player.setSource(QUrl())
             except Exception:
                 pass
+            if self._sink:
+                try:
+                    self._sink.videoFrameChanged.disconnect(self._on_video_frame)
+                except Exception:
+                    pass
+                try:
+                    self._sink.deleteLater()
+                except Exception:
+                    pass
+                self._sink = None
+            try:
+                self._player.deleteLater()
+            except Exception:
+                pass
+            self._player = None
 
         self._current_pixmap = None
+        self._cached_scaled = None
+        self._cached_size = None
         self._wallpaper_path = None
         self.update()
+        gc.collect()
 
     def set_wallpaper(self, path: Path | str | None):
         self.clear_wallpaper()
@@ -1185,8 +1421,20 @@ class WallpaperWidget(QWidget):
         if ext == ".gif":
             try:
                 self._movie = QMovie(str(p))
+                max_w = max(WINDOW_W, self.width() if self.width() > 0 else WINDOW_W)
+                max_h = max(WINDOW_H, self.height() if self.height() > 0 else WINDOW_H)
+                try:
+                    reader = QImageReader(str(p))
+                    orig_sz = reader.size()
+                    if orig_sz.isValid() and (orig_sz.width() > max_w or orig_sz.height() > max_h):
+                        target_sz = orig_sz.scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+                        self._movie.setScaledSize(target_sz)
+                except Exception:
+                    pass
                 self._movie.frameChanged.connect(self._on_movie_frame)
                 self._movie.start()
+                if self._is_paused or not self.isVisible() or (self.window() and self.window().isMinimized()):
+                    self._movie.setPaused(True)
                 self._current_pixmap = self._movie.currentPixmap()
                 self.update()
                 return
@@ -1197,16 +1445,15 @@ class WallpaperWidget(QWidget):
         video_exts = (".mp4", ".mkv", ".avi", ".webm", ".mov", ".wmv", ".flv", ".m4v")
         if ext in video_exts and HAS_MULTIMEDIA:
             try:
-                if self._player is None:
-                    self._player = QMediaPlayer(self)
-                    self._sink = QVideoSink(self)
-                    self._player.setVideoSink(self._sink)
-                    self._player.setAudioOutput(None)
-                    self._sink.videoFrameChanged.connect(self._on_video_frame)
-
+                self._player = QMediaPlayer(self)
+                self._sink = QVideoSink(self)
+                self._player.setVideoSink(self._sink)
+                self._player.setAudioOutput(None)
+                self._sink.videoFrameChanged.connect(self._on_video_frame)
                 self._player.setLoops(QMediaPlayer.Loops.Infinite)
                 self._player.setSource(QUrl.fromLocalFile(str(p)))
-                self._player.play()
+                if not self._is_paused and self.isVisible() and not (self.window() and self.window().isMinimized()):
+                    self._player.play()
                 return
             except Exception:
                 pass
@@ -1215,7 +1462,17 @@ class WallpaperWidget(QWidget):
         try:
             pm = QPixmap(str(p))
             if not pm.isNull():
+                max_w = max(WINDOW_W, self.width() if self.width() > 0 else WINDOW_W)
+                max_h = max(WINDOW_H, self.height() if self.height() > 0 else WINDOW_H)
+                if pm.width() > max_w or pm.height() > max_h:
+                    pm = pm.scaled(
+                        max_w, max_h,
+                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                        Qt.TransformationMode.SmoothTransformation
+                    )
                 self._current_pixmap = pm
+                self._cached_scaled = None
+                self._cached_size = None
                 self.update()
                 return
         except Exception:
@@ -1231,38 +1488,79 @@ class WallpaperWidget(QWidget):
                 self._sink.videoFrameChanged.connect(self._on_video_frame)
                 self._player.setLoops(QMediaPlayer.Loops.Infinite)
                 self._player.setSource(QUrl.fromLocalFile(str(p)))
-                self._player.play()
+                if not self._is_paused and self.isVisible() and not (self.window() and self.window().isMinimized()):
+                    self._player.play()
             except Exception:
                 pass
 
     def _on_movie_frame(self):
+        if self._is_paused or not self.isVisible():
+            return
+        win = self.window()
+        if win and win.isMinimized():
+            return
         if self._movie:
             pm = self._movie.currentPixmap()
             if not pm.isNull():
                 self._current_pixmap = pm
+                self._cached_scaled = None
+                self._cached_size = None
                 self.update()
 
     def _on_video_frame(self, frame: "QVideoFrame"):
+        if self._is_paused or not self.isVisible():
+            return
+        win = self.window()
+        if win and win.isMinimized():
+            return
+
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+
         img = frame.toImage()
-        if not img.isNull():
-            self._current_pixmap = QPixmap.fromImage(img)
-            self.update()
+        if img.isNull():
+            return
+
+        if (img.width() == w and img.height() >= h) or (img.height() == h and img.width() >= w):
+            self._cached_scaled = QPixmap.fromImage(img)
+        else:
+            scaled_img = img.scaled(
+                w, h,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.FastTransformation
+            )
+            self._cached_scaled = QPixmap.fromImage(scaled_img)
+
+        self._cached_size = self.size()
+        self._cached_pos = (
+            (w - self._cached_scaled.width()) // 2,
+            (h - self._cached_scaled.height()) // 2
+        )
+        self._current_pixmap = self._cached_scaled
+        self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-
         w, h = self.width(), self.height()
-        if self._current_pixmap and not self._current_pixmap.isNull() and w > 0 and h > 0:
-            scaled = self._current_pixmap.scaled(
-                w, h,
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation
-            )
-            x = (w - scaled.width()) // 2
-            y = (h - scaled.height()) // 2
-            painter.drawPixmap(x, y, scaled)
+        if w > 0 and h > 0 and (
+            (self._cached_scaled and not self._cached_scaled.isNull())
+            or (self._current_pixmap and not self._current_pixmap.isNull())
+        ):
+            sz = self.size()
+            if self._cached_scaled is None or self._cached_scaled.isNull() or self._cached_size != sz:
+                src = self._current_pixmap if (self._current_pixmap and not self._current_pixmap.isNull()) else self._cached_scaled
+                self._cached_scaled = src.scaled(
+                    w, h,
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation
+                )
+                self._cached_size = sz
+                self._cached_pos = (
+                    (w - self._cached_scaled.width()) // 2,
+                    (h - self._cached_scaled.height()) // 2
+                )
+            painter.drawPixmap(self._cached_pos[0], self._cached_pos[1], self._cached_scaled)
         else:
             painter.fillRect(self.rect(), QColor(self._color1))
 
@@ -1718,7 +2016,9 @@ class ConnectWorker(QThread):
             if _is_winws_running():
                 self.connected.emit()
             else:
-                self.failed.emit("winws.exe did not start within timeout")
+                exe = _find_winws_exe(self.bat_path.parent)
+                exe_name = exe.name if exe else "winws.exe"
+                self.failed.emit(f"{exe_name} did not start within timeout")
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -2630,16 +2930,901 @@ STRATEGIES = [
 ]
 
 
-def _generate_bat_content(zapret_dir: Path, strategy_args: str, name: str = "") -> str:
-    """Generate a complete bat file content using a strategy."""
-    bin_dir = zapret_dir / "bin"
+def _add_ip_id_zero(token: str) -> str:
+    """Append :ip_id=zero to a v2 --lua-desync action if it supports standard ip_id and lacks it."""
+    if not token.startswith("--lua-desync="):
+        return token
+    body = token[len("--lua-desync="):]
+    func = body.split(":", 1)[0].lower()
+    if func in ("fake", "multisplit", "multidisorder", "multidisorder_legacy",
+                "fakedsplit", "fakeddisorder", "hostfakesplit", "tcpseg", "send", "pktmod"):
+        if "ip_id=" not in body:
+            return f"{token}:ip_id=zero"
+    return token
+
+
+def _derive_v2_http_lines(spec: dict) -> list[str]:
+    """Derive safe --payload=http_req actions from a zapret2 TLS strategy spec."""
+    if "http" in spec:
+        return list(spec["http"])
+    if spec.get("oob_only"):
+        return []
+    tls = spec.get("tls", [])
+    joined = " ".join(tls)
+    if "cloned" in joined or "luaexec" in joined or "tcpseg" in joined:
+        return [
+            "--lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ]
+    out: list[str] = []
+    for tok in tls:
+        if not tok.startswith("--lua-desync="):
+            continue
+        t = re.sub(r":tls_mod=[^:]+", "", tok)
+        t = re.sub(r":blob=(?!zero4:|zero256:|stun2?:)[^:]+", ":blob=tls_sferum", t)
+        t = re.sub(r":seqovl_pattern=rnd", ":seqovl_pattern=tls_sferum", t)
+        out.append(t)
+    return out or ["--lua-desync=multisplit:pos=1,midsld"]
+
+
+def _s2(
+    name: str,
+    tls: list[str],
+    *,
+    quic: str = "quic_google",
+    pre: list[str] | None = None,
+    yt: list[str] | None = None,
+    http: list[str] | None = None,
+    init: list[str] | None = None,
+    oob_only: bool = False,
+) -> tuple[str, dict]:
+    spec: dict = {"tls": tls, "quic": quic}
+    if pre:
+        spec["pre"] = pre
+    if yt is not None:
+        spec["yt"] = yt
+    if http is not None:
+        spec["http"] = http
+    if init:
+        spec["init"] = init
+    if oob_only:
+        spec["oob_only"] = True
+    return (name, spec)
+
+
+_QUIC_PRESETS_V2: dict[str, list[str]] = {
+    "quic_google": [
+        "--lua-desync=fake:blob=quic_google:repeats=6",
+    ],
+    "quic_multi_send": [
+        "--lua-desync=fake:blob=quic_google2:repeats=4:ip_id=zero",
+        "--lua-desync=fake:blob=quic_google3:repeats=1:ip_id=zero",
+        "--lua-desync=send:repeats=1:dir=out:ip_id=zero",
+    ],
+    "quic_udplen": [
+        "--lua-desync=fake:blob=quic_google2:repeats=6",
+        "--lua-desync=fake:blob=quic_google3:repeats=1",
+        "--lua-desync=udplen:increment=32:min=1200:max=1300",
+    ],
+    "quic_upgrade": [
+        "--lua-desync=fake:blob=quic_rutube:repeats=5",
+        "--lua-desync=quic_upgrade",
+    ],
+}
+
+
+STRATEGIES_V2: list[tuple[str, dict]] = [
+    # ── 1. Multisplit + seqovl / segmented (>MTU) variants ──
+    _s2("v2-multisplit-568-4pda",
+        ["--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda"],
+        quic="quic_google"),
+    _s2("v2-multisplit-681-google",
+        ["--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google"],
+        quic="quic_google"),
+    _s2("v2-multisplit-652-pos2-google",
+        ["--lua-desync=multisplit:pos=2:seqovl=652:seqovl_pattern=tls_google"],
+        quic="quic_multi_send"),
+    _s2("v2-multisplit-600-sni4-google3",
+        ["--lua-desync=multisplit:pos=2,sld+2,midsld+2,endhost-3:seqovl=600:seqovl_pattern=tls_google3"],
+        quic="quic_upgrade"),
+    _s2("v2-multisplit-717-sni4-google2",
+        ["--lua-desync=multisplit:pos=1,sld+2,midsld+2,endhost-3:seqovl=717:seqovl_pattern=tls_google2"],
+        quic="quic_udplen"),
+    _s2("v2-multisplit-664-onetrust",
+        ["--lua-desync=multisplit:pos=1:seqovl=664:seqovl_pattern=tls_onetrust"],
+        quic="quic_google"),
+    _s2("v2-multisplit-654-5ka",
+        ["--lua-desync=multisplit:pos=1:seqovl=654:seqovl_pattern=tls_5ka"],
+        quic="quic_multi_send"),
+    _s2("v2-multisplit-679-sniext-google",
+        ["--lua-desync=multisplit:pos=2,sniext+1:seqovl=679:seqovl_pattern=tls_google"],
+        quic="quic_udplen"),
+    _s2("v2-multisplit-480-midsld-stun2",
+        ["--lua-desync=multisplit:pos=1,midsld:seqovl=480:seqovl_pattern=stun2"],
+        quic="quic_upgrade"),
+    _s2("v2-multisplit-661-sferum",
+        ["--lua-desync=multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum"],
+        quic="quic_google"),
+    _s2("v2-multisplit-1100-awswaf",
+        ["--lua-desync=multisplit:pos=1:seqovl=1100:seqovl_pattern=tls_awswaf"],
+        quic="quic_multi_send"),
+    _s2("v2-multisplit-1500-seg-google",
+        ["--lua-desync=multisplit:pos=1,midsld:seqovl=1500:seqovl_pattern=tls_google"],
+        quic="quic_udplen"),
+    _s2("v2-multisplit-2200-seg-google2",
+        ["--lua-desync=multisplit:pos=2:seqovl=2200:seqovl_pattern=tls_google2"],
+        quic="quic_upgrade"),
+    _s2("v2-multisplit-midsld",
+        ["--lua-desync=multisplit:pos=1,midsld"],
+        quic="quic_google"),
+    _s2("v2-multisplit-sniext",
+        ["--lua-desync=multisplit:pos=2,sniext+1"],
+        quic="quic_multi_send"),
+    _s2("v2-multisplit-sld-endhost",
+        ["--lua-desync=multisplit:pos=sld,sld+3,endhost-1"],
+        quic="quic_udplen"),
+
+    # ── 2. Fake + Multisplit (dual-fake & fooling combos) ──
+    _s2("v2-fake-tls-auto-alt4",
+        [
+            "--lua-desync=fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:repeats=6",
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:repeats=5",
+            "--lua-desync=multisplit:pos=sld,sld+3,endhost-1:seqovl=600:seqovl_pattern=tls_google3",
+        ],
+        quic="quic_upgrade"),
+    _s2("v2-fake-tls-auto-alt2",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=10000000:tcp_ack=-66000:repeats=8",
+            "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google",
+        ],
+        quic="quic_google"),
+    _s2("v2-fake-tls-auto-alt3",
+        [
+            "--lua-desync=fake:blob=zero4:tcp_ts=-600000:repeats=11",
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000:repeats=8",
+            "--lua-desync=multisplit:pos=1,midsld-1,endhost-1:seqovl=717:seqovl_pattern=tls_google2",
+        ],
+        quic="quic_upgrade"),
+    _s2("v2-alt4-seq1000-tsup",
+        [
+            "--lua-desync=fake:blob=stun:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6",
+            "--lua-desync=fake:blob=tls_google:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6",
+            "--lua-desync=multisplit",
+        ],
+        yt=[
+            "--lua-desync=fake:blob=zero4:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=11",
+            "--lua-desync=fake:blob=tls_google3:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=6",
+            "--lua-desync=multisplit:pos=1,sld,sld+3,endhost-1:seqovl=600:seqovl_pattern=tls_google3:ip_id=zero",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-alt11-stun2-sferum-ts",
+        [
+            "--lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=8",
+            "--lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=8",
+            "--lua-desync=multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-exp-sferum-stun2-ts",
+        [
+            "--lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=4",
+            "--lua-desync=multisplit:pos=1:seqovl=480:seqovl_pattern=stun2",
+        ],
+        yt=[
+            "--lua-desync=fake:blob=zero4:tcp_ts=-600000:ip_id=zero:repeats=11",
+            "--lua-desync=fake:blob=tls_sferum:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000:repeats=4",
+            "--lua-desync=multisplit:pos=2,sld+2,midsld+2,endhost-3:seqovl=717:seqovl_pattern=tls_google2:ip_id=zero",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-fake-multisplit-md5-r6-google",
+        [
+            "--lua-desync=fake:blob=tls_google:tcp_md5:repeats=6",
+            "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google",
+        ],
+        quic="quic_google"),
+    _s2("v2-fake-multisplit-md5-r11-4pda",
+        [
+            "--lua-desync=fake:blob=tls_4pda:tcp_md5:repeats=11",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-fake-multisplit-badseq-r8",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:repeats=8",
+            "--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-fake-multisplit-seq2-tsup",
+        [
+            "--lua-desync=fake:blob=zero4:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=6",
+            "--lua-desync=fake:blob=tls_google:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=8",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ],
+        quic="quic_upgrade"),
+    _s2("v2-fake-multisplit-padencap-ts",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,padencap,sni=www.google.com:tcp_ts=-600000:repeats=6",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ],
+        quic="quic_google"),
+    _s2("v2-fake-multisplit-padencap-badseq",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,padencap,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:repeats=8",
+            "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-fake-multisplit-autottl1-r6",
+        [
+            "--lua-desync=fake:blob=tls_google:ip_autottl=-1,3-20:ip6_autottl=-1,3-20:repeats=6",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-fake-multisplit-autottl2-r8",
+        [
+            "--lua-desync=fake:blob=tls_onetrust:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:tcp_md5:repeats=8",
+            "--lua-desync=multisplit:pos=1:seqovl=664:seqovl_pattern=tls_onetrust",
+        ],
+        quic="quic_upgrade"),
+    _s2("v2-fake-multisplit-ttl4",
+        [
+            "--lua-desync=fake:blob=tls_google:ip_ttl=4:ip6_ttl=4:repeats=6",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ],
+        quic="quic_google"),
+    _s2("v2-fake-multisplit-ttl5-yaru",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=ya.ru:ip_ttl=5:ip6_ttl=5:repeats=6",
+            "--lua-desync=multisplit:pos=2,sniext+1",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-fake-multisplit-ttl6-noack",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_flags_unset=ack:ip_ttl=6:ip6_ttl=6:repeats=6",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-fake-multisplit-noack-r8",
+        [
+            "--lua-desync=fake:blob=tls_google2:tcp_flags_unset=ack:repeats=8",
+            "--lua-desync=multisplit:pos=1:seqovl=717:seqovl_pattern=tls_google2",
+        ],
+        quic="quic_upgrade"),
+    _s2("v2-fake-multisplit-5ka-ts",
+        [
+            "--lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=4",
+            "--lua-desync=fake:blob=tls_5ka:tcp_ts=-600000:repeats=6",
+            "--lua-desync=multisplit:pos=1:seqovl=654:seqovl_pattern=tls_5ka",
+        ],
+        quic="quic_google"),
+    _s2("v2-fake-multisplit-onetrust-badseq",
+        [
+            "--lua-desync=fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:repeats=6",
+            "--lua-desync=fake:blob=tls_onetrust:tcp_seq=-10000:tcp_ack=-66000:repeats=8",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-fake-multisplit-awswaf-ts",
+        [
+            "--lua-desync=fake:blob=tls_awswaf:tcp_ts=-600000:repeats=6",
+            "--lua-desync=multisplit:pos=2,sld+2,midsld+2",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-fake-multisplit-steam-badseq",
+        [
+            "--lua-desync=fake:blob=tls_steamstatic:tcp_seq=-10000:tcp_ack=-66000:repeats=6",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ],
+        quic="quic_upgrade"),
+    _s2("v2-fake-multisplit-zero256-seg",
+        [
+            "--lua-desync=fake:blob=zero256:tcp_ts=-600000:repeats=6",
+            "--lua-desync=multisplit:pos=1:seqovl=1400:seqovl_pattern=tls_google",
+        ],
+        quic="quic_google"),
+    _s2("v2-fake-multisplit-rndinit-ts",
+        [
+            "--lua-desync=fake:blob=fake_rnd_tls:tls_mod=dupsid,padencap:tcp_flags_unset=ack:tcp_ts=-600000:repeats=6",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ],
+        init=['--lua-init="fake_rnd_tls=tls_mod(fake_default_tls,\'rnd,rndsni\')"'],
+        http=[
+            "--lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ],
+        quic="quic_multi_send"),
+
+    # ── 3. Fake + Multidisorder / Multidisorder_legacy ──
+    _s2("v2-alt14-stun2-sochi-badseq",
+        [
+            "--lua-desync=fake:blob=stun2:tcp_seq=-10000:tcp_ack=-66000:repeats=3",
+            "--lua-desync=fake:blob=tls_sochi_park:tcp_seq=-10000:tcp_ack=-66000:repeats=6",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        yt=[
+            "--lua-desync=fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=11",
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=7",
+            "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-fake-tls-auto-dis",
+        [
+            "--lua-desync=fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-fake-multidisorder-sni4",
+        [
+            "--lua-desync=fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:repeats=7",
+            "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3",
+        ],
+        quic="quic_google"),
+    _s2("v2-fake-multidisorder-ts-r6",
+        [
+            "--lua-desync=fake:blob=tls_google:tcp_ts=-600000:repeats=6",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-fake-multidisorder-ts-r11-sferum",
+        [
+            "--lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=11",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-fake-multidisorder-md5-r6",
+        [
+            "--lua-desync=fake:blob=tls_google:tcp_md5:repeats=6",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        quic="quic_upgrade"),
+    _s2("v2-fake-multidisorder-md5-r11-4pda",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=4pda.to:tcp_md5:repeats=11",
+            "--lua-desync=multidisorder:pos=2,sniext+1",
+        ],
+        quic="quic_google"),
+    _s2("v2-fake-multidisorder-seq2-tsup",
+        [
+            "--lua-desync=fake:blob=zero4:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=6",
+            "--lua-desync=fake:blob=tls_google2:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=8",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-fake-multidisorder-padencap-ts",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,padencap,sni=www.google.com:tcp_ts=-600000:repeats=8",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-fake-multidisorder-padencap-badseq",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,padencap,sni=ya.ru:tcp_seq=-10000:tcp_ack=-66000:repeats=8",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        quic="quic_upgrade"),
+    _s2("v2-fake-multidisorder-autottl2",
+        [
+            "--lua-desync=fake:blob=tls_google:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:repeats=8",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        quic="quic_google"),
+    _s2("v2-fake-multidisorder-ttl4",
+        [
+            "--lua-desync=fake:blob=tls_onetrust:ip_ttl=4:ip6_ttl=4:repeats=6",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-fake-multidisorder-noack",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_flags_unset=ack:repeats=8",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-fake-multidisorder-seqovl-midsld",
+        [
+            "--lua-desync=fake:blob=tls_google:tcp_ts=-600000:repeats=6",
+            "--lua-desync=multidisorder:pos=sld+1,endhost-1:seqovl=sld:seqovl_pattern=tls_google",
+        ],
+        quic="quic_upgrade"),
+    _s2("v2-multidisorder-pure-midsld",
+        ["--lua-desync=multidisorder:pos=1,midsld"],
+        quic="quic_google"),
+    _s2("v2-multidisorder-legacy-badseq",
+        [
+            "--lua-desync=fake:blob=tls_google:tcp_seq=-10000:tcp_ack=-66000:repeats=6",
+            "--lua-desync=multidisorder_legacy:pos=1,midsld",
+        ],
+        quic="quic_multi_send"),
+
+    # ── 4. Fake + Fakedsplit & Fakeddisorder ──
+    _s2("v2-alt-fakedsplit-ts-r6",
+        [
+            "--lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=6",
+            "--lua-desync=fake:blob=tls_google2:tcp_ts=-600000:repeats=6",
+            "--lua-desync=fakedsplit:tcp_ts=-600000:repeats=6",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-fake-tls-auto-alt-fakedsplit",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=8",
+            "--lua-desync=fakedsplit:pos=1,sld+2,midsld-1:nofake4:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=8",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-fakedsplit-google-seq-r6",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000:repeats=6",
+            "--lua-desync=fakedsplit:pos=1,sld+1,midsld+1:tcp_ts=-600000:seqovl=620:nofake4:repeats=5",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-fakedsplit-badseq-r8",
+        ["--lua-desync=fakedsplit:pos=midsld:tcp_seq=-10000:tcp_ack=-66000:repeats=8"],
+        quic="quic_upgrade"),
+    _s2("v2-fakedsplit-md5-r6",
+        ["--lua-desync=fakedsplit:pos=midsld:tcp_md5:repeats=6"],
+        quic="quic_google"),
+    _s2("v2-fakedsplit-ts-pattern-google",
+        ["--lua-desync=fakedsplit:pos=sniext+1:pattern=tls_google:tcp_ts=-600000:repeats=6"],
+        quic="quic_multi_send"),
+    _s2("v2-fakedsplit-autottl1-r6",
+        ["--lua-desync=fakedsplit:pos=sld+1:pattern=tls_google:ip_autottl=-1,3-20:ip6_autottl=-1,3-20:repeats=6"],
+        quic="quic_udplen"),
+    _s2("v2-fakedsplit-ttl4-r8",
+        ["--lua-desync=fakedsplit:pos=midsld:ip_ttl=4:ip6_ttl=4:repeats=8"],
+        quic="quic_upgrade"),
+    _s2("v2-fakedsplit-noack-r6",
+        ["--lua-desync=fakedsplit:pos=midsld:tcp_flags_unset=ack:repeats=6"],
+        quic="quic_google"),
+    _s2("v2-fakeddisorder-ts-r6",
+        ["--lua-desync=fakeddisorder:pos=midsld:tcp_ts=-600000:repeats=6"],
+        quic="quic_multi_send"),
+    _s2("v2-fakeddisorder-badseq-r8",
+        [
+            "--lua-desync=fake:blob=tls_google:tcp_seq=-10000:tcp_ack=-66000:repeats=6",
+            "--lua-desync=fakeddisorder:pos=sld+2:tcp_seq=-10000:tcp_ack=-66000:repeats=8",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-fakeddisorder-md5-r6",
+        ["--lua-desync=fakeddisorder:pos=midsld:tcp_md5:nofake4:repeats=6"],
+        quic="quic_upgrade"),
+    _s2("v2-fakeddisorder-pattern-google",
+        ["--lua-desync=fakeddisorder:pos=sniext+1:pattern=tls_google:tcp_ts=-600000:repeats=6"],
+        quic="quic_google"),
+    _s2("v2-fakeddisorder-autottl2",
+        ["--lua-desync=fakeddisorder:pos=midsld:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:repeats=6"],
+        quic="quic_multi_send"),
+
+    # ── 5. Hostfakesplit variants ──
+    _s2("v2-hostfakesplit-google-ts",
+        ["--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000"],
+        quic="quic_google"),
+    _s2("v2-hostfakesplit-alt13-midhost",
+        ["--lua-desync=hostfakesplit:host=www.google.com:midhost=midsld-1:tcp_ts=-600000:repeats=4"],
+        quic="quic_upgrade"),
+    _s2("v2-hostfakesplit-alt9-ozon-md5",
+        ["--lua-desync=hostfakesplit:host=ozon.ru:tcp_ts=-600000:tcp_md5:repeats=4"],
+        quic="quic_multi_send"),
+    _s2("v2-hostfakesplit-alt3-yaru",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=ya.ru:tcp_ts=-600000",
+            "--lua-desync=hostfakesplit:host=ya.ru:tcp_ts=-600000",
+        ],
+        quic="quic_google"),
+    _s2("v2-hostfakesplit-alt3-google",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000",
+            "--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-hostfakesplit-alt13-mailru",
+        [
+            "--lua-desync=fake:blob=tls_sochi_park:tcp_ts=-600000:repeats=5",
+            "--lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=5",
+            "--lua-desync=hostfakesplit:host=mail.ru:tcp_ts=-600000:repeats=5",
+        ],
+        quic="quic_upgrade"),
+    _s2("v2-hostfakesplit-badseq-midhost",
+        [
+            "--lua-desync=fake:blob=tls_google:tcp_seq=-10000:tcp_ack=-66000:repeats=6",
+            "--lua-desync=hostfakesplit:host=www.google.com:midhost=midsld:tcp_seq=-10000:tcp_ack=-66000",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-hostfakesplit-disorder-after",
+        ["--lua-desync=hostfakesplit:host=www.google.com:midhost=midsld:disorder_after=-1:tcp_ts=-600000:repeats=4"],
+        quic="quic_udplen"),
+    _s2("v2-hostfakesplit-4pda-tsup",
+        ["--lua-desync=hostfakesplit:host=4pda.to:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=6"],
+        quic="quic_google"),
+    _s2("v2-hostfakesplit-autottl-google",
+        ["--lua-desync=hostfakesplit:host=www.google.com:midhost=midsld:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:repeats=4"],
+        quic="quic_upgrade"),
+
+    # ── 6. Syndata & Wssize chains ──
+    _s2("v2-syndata-alt5-dis",
+        [
+            "--lua-desync=fake:blob=tls_google3:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:repeats=7",
+            "--lua-desync=fake:blob=stun2:tcp_seq=-10000:tcp_ack=-66000:repeats=3",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        pre=["--lua-desync=syndata"],
+        quic="quic_udplen"),
+    _s2("v2-syndata-multisplit-681",
+        ["--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google"],
+        pre=["--lua-desync=syndata"],
+        quic="quic_google"),
+    _s2("v2-syndata-fakedsplit-ts",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000:repeats=6",
+            "--lua-desync=fakedsplit:pos=midsld:tcp_ts=-600000:repeats=6",
+        ],
+        pre=["--lua-desync=syndata"],
+        quic="quic_multi_send"),
+    _s2("v2-syndata-hostfakesplit",
+        ["--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000"],
+        pre=["--lua-desync=syndata"],
+        quic="quic_udplen"),
+    _s2("v2-wssize-syndata-multisplit",
+        ["--lua-desync=multisplit:pos=1,midsld"],
+        pre=["--lua-desync=wssize:wsize=1:scale=6", "--lua-desync=syndata"],
+        quic="quic_upgrade"),
+    _s2("v2-wssize-fake-multidisorder",
+        [
+            "--lua-desync=fake:blob=tls_google:tcp_ts=-600000:repeats=6",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        pre=["--lua-desync=wssize:wsize=1:scale=4"],
+        quic="quic_google"),
+    _s2("v2-syndata-pure-seqovl-568",
+        ["--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda"],
+        pre=["--lua-desync=syndata"],
+        quic="quic_multi_send"),
+    _s2("v2-synack-multisplit-google",
+        ["--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google"],
+        pre=["--lua-desync=synack"],
+        quic="quic_udplen"),
+
+    # ── 7. Pure fake multi-blob chains ──
+    _s2("v2-simple-fake-google-ts",
+        ["--lua-desync=fake:blob=tls_google:tcp_ts=-600000:repeats=6"],
+        quic="quic_google"),
+    _s2("v2-simple-fake-alt-tsup",
+        [
+            "--lua-desync=fake:blob=stun2:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=6",
+            "--lua-desync=fake:blob=tls_google:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=6",
+        ],
+        quic="quic_google"),
+    _s2("v2-simple-fake-alt2-stun2-sferum",
+        [
+            "--lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=6",
+            "--lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-alt10-stun-4pda",
+        [
+            "--lua-desync=fake:blob=stun:tcp_ts=-600000:repeats=6",
+            "--lua-desync=fake:blob=tls_4pda:tcp_ts=-600000:repeats=6",
+        ],
+        quic="quic_google"),
+    _s2("v2-fake-padencap-rnd-badseq",
+        ["--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,padencap,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:repeats=8"],
+        quic="quic_udplen"),
+    _s2("v2-fake-onetrust-md5",
+        ["--lua-desync=fake:blob=tls_onetrust:tcp_md5:repeats=8"],
+        quic="quic_upgrade"),
+    _s2("v2-fake-5ka-stun2-seq2",
+        [
+            "--lua-desync=fake:blob=stun2:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=6",
+            "--lua-desync=fake:blob=tls_5ka:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=8",
+        ],
+        quic="quic_google"),
+    _s2("v2-fake-awswaf-autottl",
+        ["--lua-desync=fake:blob=tls_awswaf:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:repeats=6"],
+        quic="quic_multi_send"),
+
+    # ── 8. Exclusive zapret2 Dynamic Lua Strategies (clone / luaexec+tcpseg / pktmod / oob) ──
+    _s2("v2-clone-google-ts-multisplit",
+        [
+            "--lua-desync=tls_client_hello_clone:blob=cloned:sni_first=www.google.com:fallback=tls_google",
+            "--lua-desync=fake:blob=cloned:tcp_ts=-600000:repeats=6",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-clone-yaru-badseq-dis",
+        [
+            "--lua-desync=tls_client_hello_clone:blob=cloned:sni_first=ya.ru:fallback=tls_sferum",
+            "--lua-desync=fake:blob=cloned:tcp_seq=-10000:tcp_ack=-66000:repeats=6",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        quic="quic_upgrade"),
+    _s2("v2-clone-4pda-md5-fakedsplit",
+        [
+            "--lua-desync=tls_client_hello_clone:blob=cloned:sni_first=4pda.to:fallback=tls_4pda",
+            "--lua-desync=fake:blob=cloned:tcp_md5:repeats=6",
+            "--lua-desync=fakedsplit:pos=midsld:tcp_md5:repeats=4",
+        ],
+        quic="quic_google"),
+    _s2("v2-clone-google-pad-noack",
+        [
+            "--lua-desync=tls_client_hello_clone:blob=cloned:sni_first=www.google.com:fallback=tls_google",
+            "--lua-desync=fake:blob=cloned:tcp_flags_unset=ack:repeats=8",
+            "--lua-desync=multisplit:pos=1,sniext+1",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-luaexec-rnd-seqovl",
+        [
+            '--lua-desync=luaexec:code="desync.rnd=brandom_az(math.random(5,10))"',
+            "--lua-desync=tcpseg:pos=0,-1:seqovl=#rnd:seqovl_pattern=rnd",
+            "--lua-desync=drop:payload=known",
+        ],
+        quic="quic_udplen"),
+    _s2("v2-luaexec-fake-rnd-seqovl",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000:repeats=6",
+            '--lua-desync=luaexec:code="desync.rnd=brandom_az(math.random(16,32))"',
+            "--lua-desync=tcpseg:pos=0,-1:seqovl=#rnd:seqovl_pattern=rnd",
+            "--lua-desync=drop:payload=known",
+        ],
+        quic="quic_upgrade"),
+    _s2("v2-pktmod-tsup-multisplit",
+        [
+            "--lua-desync=fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:repeats=6",
+            "--lua-desync=pktmod:tcp_ts_up",
+            "--lua-desync=multisplit:pos=1,midsld",
+        ],
+        quic="quic_google"),
+    _s2("v2-pktmod-ttl-disorder",
+        [
+            "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:ip_ttl=4:ip6_ttl=4:repeats=6",
+            "--lua-desync=pktmod:tcp_ts_up",
+            "--lua-desync=multidisorder:pos=1,midsld",
+        ],
+        quic="quic_multi_send"),
+    _s2("v2-oob-midsld",
+        ["--lua-desync=oob:char=x:urp=midsld"],
+        pre=["--in-range=-s2", "--payload=all"],
+        oob_only=True,
+        quic="quic_google"),
+    _s2("v2-oob-zero-begin",
+        ["--lua-desync=oob:byte=0:urp=b"],
+        pre=["--in-range=-s2", "--payload=all"],
+        oob_only=True,
+        quic="quic_udplen"),
+]
+
+
+def _generate_bat_content_v2(zapret_dir: Path, spec: dict, name: str = "") -> str:
+    """Generate a complete zapret2 (winws2.exe) multi-profile .bat config file."""
+    _ensure_zapret2_user_lists(zapret_dir)
     lists_dir = zapret_dir / "lists"
-    bin_path = str(bin_dir).replace("/", "\\") + "\\"
-    lists_path = str(lists_dir).replace("/", "\\") + "\\"
+    lua_dir = zapret_dir / "lua"
 
-    # Replace {bin} placeholder
-    tcp_args = strategy_args.replace("{bin}", "%BIN%")
+    quic_key = spec.get("quic", "quic_google")
+    quic_lines = list(_QUIC_PRESETS_V2.get(quic_key, _QUIC_PRESETS_V2["quic_google"]))
+    if "quic_upgrade" in " ".join(quic_lines) and not (lua_dir / "quic-upgrade.lua").exists():
+        quic_lines = list(_QUIC_PRESETS_V2["quic_google"])
 
+    pre_lines = list(spec.get("pre", []))
+    tls_lines = list(spec.get("tls", []))
+    yt_raw = spec.get("yt")
+    yt_lines = list(yt_raw) if yt_raw is not None else [_add_ip_id_zero(t) for t in tls_lines]
+    http_lines = _derive_v2_http_lines(spec)
+    oob_only = bool(spec.get("oob_only", False))
+
+    all_text = " ".join(quic_lines + pre_lines + tls_lines + yt_lines + http_lines + list(spec.get("init", [])))
+
+    global_lines: list[str] = []
+    if "zero4" in all_text:
+        global_lines.append("--blob=zero4:0x00000000 ^")
+    global_lines.extend([
+        '--lua-init=@"%LUA%blobs.lua" ^',
+        '--lua-init=@"%LUA%zapret-lib.lua" ^',
+        '--lua-init=@"%LUA%zapret-antidpi.lua" ^',
+    ])
+    if "quic_upgrade" in " ".join(quic_lines) and (lua_dir / "quic-upgrade.lua").exists():
+        global_lines.append('--lua-init=@"%LUA%quic-upgrade.lua" ^')
+    if "zero256" in all_text:
+        global_lines.append('--lua-init="zero256=string.rep(string.char(0),256)" ^')
+    for extra_init in spec.get("init", []):
+        global_lines.append(f"{extra_init} ^")
+
+    def _emit(lines: list[str]) -> str:
+        return "\n".join(f"{ln} ^" for ln in lines if ln)
+
+    has_ipset_excl = (lists_dir / "ipset-exclude.txt").exists()
+    has_list_excl = (lists_dir / "list-exclude.txt").exists()
+    has_list_google = (lists_dir / "list-google.txt").exists()
+    has_ipset_all = (lists_dir / "ipset-all.txt").exists()
+    has_list_gen = (lists_dir / "list-general.txt").exists()
+
+    ipset_excl_args = (
+        '--ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt"'
+        if has_ipset_excl else
+        '--ipset-exclude="%LISTS%ipset-exclude-user.txt"'
+    )
+    list_excl_args = (
+        '--hostlist-exclude="%LISTS%list-exclude.txt" --hostlist-exclude="%LISTS%list-exclude-user.txt"'
+        if has_list_excl else
+        '--hostlist-exclude="%LISTS%list-exclude-user.txt"'
+    )
+    list_gen_args = (
+        '--hostlist="%LISTS%list-general.txt"         --hostlist="%LISTS%list-general-user.txt"'
+        if has_list_gen else
+        '--hostlist="%LISTS%list-general-user.txt"'
+    )
+    yt_host_arg = (
+        '--hostlist="%LISTS%list-google.txt"'
+        if has_list_google else
+        '--hostlist-domains=youtube.com,youtu.be,googlevideo.com,ytimg.com,youtube-nocookie.com'
+    )
+
+    sections: list[str] = []
+
+    sections.append(f"""--template=i ^
+{ipset_excl_args} ^
+--new ^
+
+--template=h ^
+{list_excl_args} ^
+--import=i ^
+--new ^
+
+%YoutubeWSProfile% ^""")
+
+    sections.append(f"""--name="Domain Quic" ^
+--filter-udp=443 ^
+{list_gen_args} ^
+--import=h ^
+--payload=quic_initial ^
+{_emit(quic_lines)}
+--new ^""")
+
+    sections.append("""--name="Discord Voice" ^
+--filter-udp=19294-19344,50000-50100 ^
+--filter-l7=discord,stun ^
+--payload=discord_ip_discovery,stun ^
+--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6 ^
+--new ^""")
+
+    if oob_only:
+        sections.append(f"""--name="Discord Media" ^
+--filter-tcp=2053,2083,2087,2096,8443 ^
+--hostlist-domains=discord.media ^
+{_emit(pre_lines)}
+{_emit(tls_lines)}
+--new ^
+
+--name="Youtube" ^
+--filter-tcp=443 ^
+{yt_host_arg} ^
+{_emit(pre_lines)}
+{_emit(yt_lines)}
+--new ^
+
+--name="Domain TLS" ^
+--filter-tcp=80,443 ^
+{list_gen_args} ^
+--import=h ^
+{_emit(pre_lines)}
+{_emit(tls_lines)}
+--new ^""")
+    else:
+        dm_pre = (_emit(pre_lines) + "\n") if pre_lines else ""
+        http_block = f"--payload=http_req ^\n{_emit(http_lines)}\n" if http_lines else ""
+        sections.append(f"""--name="Discord Media" ^
+--filter-tcp=2053,2083,2087,2096,8443 ^
+--hostlist-domains=discord.media ^
+{dm_pre}--payload=tls_client_hello ^
+{_emit(tls_lines)}
+--new ^
+
+--name="Youtube" ^
+--filter-tcp=443 ^
+{yt_host_arg} ^
+{dm_pre}--payload=tls_client_hello ^
+{_emit(yt_lines)}
+--new ^
+
+--name="Domain TLS" ^
+--filter-tcp=80,443 ^
+{list_gen_args} ^
+--import=h ^
+{dm_pre}--payload=tls_client_hello ^
+{_emit(tls_lines)}
+{http_block}--new ^""")
+
+    if has_ipset_all:
+        ip_quic_section = f"""--name="IP Quic" ^
+--filter-udp=443 ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=h ^
+--payload=quic_initial ^
+{_emit(quic_lines)}
+--new ^"""
+        sections.append(ip_quic_section)
+
+        if oob_only:
+            sections.append(f"""--name="IP TLS" ^
+--filter-tcp=80,443,8443 ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=h ^
+{_emit(pre_lines)}
+{_emit(tls_lines)}
+--new ^""")
+        else:
+            dm_pre = (_emit(pre_lines) + "\n") if pre_lines else ""
+            http_block = f"--payload=http_req ^\n{_emit(http_lines)}\n" if http_lines else ""
+            sections.append(f"""--name="IP TLS" ^
+--filter-tcp=80,443,8443 ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=h ^
+{dm_pre}--payload=tls_client_hello ^
+{_emit(tls_lines)}
+{http_block}--new ^""")
+
+        sections.append("""--name="GameFilter TCP" ^
+--filter-tcp=%GameFilterTCP% ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=i ^
+--out-range=-n4 ^
+--payload=tls_client_hello ^
+--lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=6 ^
+--lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6 ^
+--lua-desync=multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum ^
+--payload=http_req ^
+--lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6 ^
+--lua-desync=multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum ^
+--payload=unknown ^
+--lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=6:payload=all ^
+--lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6:payload=all ^
+--new ^
+
+--name="GameFilter UDP" ^
+--filter-udp=%GameFilterUDP% ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=i ^
+--out-range=-n3 ^
+--payload=all ^
+--lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all""")
+    else:
+        # Remove trailing " ^" from last section
+        sections[-1] = re.sub(r"\s*\^\s*$", "", sections[-1])
+
+    rem_line = f"rem zapret++ strategy: {name}\n" if name else ""
+    body = "\n\n".join(s.rstrip() for s in sections)
+    init_block = "\n".join(global_lines)
+
+    content = f'''@echo off
+{rem_line}chcp 65001 > nul
+:: 65001 - UTF-8
+
+cd /d "%~dp0"
+call service.bat status_zapret
+call service.bat load_game_filter
+call service.bat load_youtube_ws
+call service.bat load_user_lists
+echo:
+
+set "BIN=%~dp0bin\\"
+set "LISTS=%~dp0lists\\"
+set "LUA=%~dp0lua\\"
+cd /d %BIN%
+
+start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% --wf-udp-out=443,19294-19344,50000-50100,%GameFilterUDP% %YoutubeWSOptions% ^
+
+{init_block}
+
+{body}
+'''
+    return content
+
+
+def _generate_bat_content(zapret_dir: Path, strategy_spec, name: str = "") -> str:
+    """Generate a complete bat file content using either zapret1 (str) or zapret2 (dict)."""
+    if isinstance(strategy_spec, dict) or _detect_zapret_engine(zapret_dir) == 2:
+        if isinstance(strategy_spec, dict):
+            return _generate_bat_content_v2(zapret_dir, strategy_spec, name)
+
+    # Legacy zapret1 (winws.exe) generation
+    tcp_args = str(strategy_spec).replace("{bin}", "%BIN%")
     rem_line = f"rem zapret++ strategy: {name}\n" if name else ""
     content = f'''@echo off
 {rem_line}chcp 65001 > nul
@@ -2658,28 +3843,49 @@ start "zapret: %~n0" /min "%BIN%winws.exe" --wf-tcp=80,443 --wf-udp=443,19294-19
     return content
 
 
-def _extract_strategy_counter(arg_str: str) -> Counter:
-    tokens = []
-    clean_str = re.sub(r'\^\s*[\r\n]+', ' ', arg_str)
-    for tok in clean_str.split():
-        tok = tok.strip().strip('"').strip("'")
-        if not tok or not tok.lower().startswith("--dpi-desync"):
-            continue
-        tok = tok.replace("{bin}", "").replace("%BIN%", "").replace("%bin%", "")
-        if "=" in tok:
-            k, v = tok.split("=", 1)
-            v = v.strip('"').strip("'").replace("\\", "/").split("/")[-1].lower()
-            tokens.append(f"{k.lower()}={v}")
-        else:
-            tokens.append(tok.lower())
+def _extract_strategy_counter(arg_str, engine: int = 1) -> Counter:
+    if isinstance(arg_str, dict):
+        parts = list(arg_str.get("pre", [])) + list(arg_str.get("tls", []))
+        clean_str = " ".join(parts)
+        engine = 2
+    else:
+        clean_str = re.sub(r'\^(?:[ \t]*\r?\n)+', ' ', str(arg_str))
+        if "--lua-desync" in clean_str.lower():
+            engine = 2
+
+    tokens: list[str] = []
+    if engine == 2:
+        for tok in _tokenize_cmdline(clean_str):
+            low = tok.lower()
+            if low.startswith("--payload=http_req"):
+                break
+            if low.startswith(("--lua-desync=", "--in-range=", "--out-range=")):
+                if low.startswith("--lua-desync="):
+                    val = re.sub(r":ip_id=zero\b", "", low)
+                    tokens.append(val)
+                else:
+                    tokens.append(low)
+    else:
+        for tok in clean_str.split():
+            tok = tok.strip().strip('"').strip("'")
+            if not tok or not tok.lower().startswith("--dpi-desync"):
+                continue
+            tok = tok.replace("{bin}", "").replace("%BIN%", "").replace("%bin%", "")
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                v = v.strip('"').strip("'").replace("\\", "/").split("/")[-1].lower()
+                tokens.append(f"{k.lower()}={v}")
+            else:
+                tokens.append(tok.lower())
     return Counter(tokens)
 
 
-def _is_strategy_existing(zapret_dir: Path, strategy_args: str, strategy_name: str = "") -> bool:
+def _is_strategy_existing(zapret_dir: Path, strategy_args, strategy_name: str = "") -> bool:
     if not zapret_dir.exists():
         return False
 
-    candidate_counter = _extract_strategy_counter(strategy_args)
+    engine = 2 if isinstance(strategy_args, dict) else _detect_zapret_engine(zapret_dir)
+    candidate_counter = _extract_strategy_counter(strategy_args, engine=engine)
     if not candidate_counter:
         return False
 
@@ -2701,15 +3907,15 @@ def _is_strategy_existing(zapret_dir: Path, strategy_args: str, strategy_name: s
                 return True
 
         # 2. Match by exact desync parameters counter
-        clean_bat = re.sub(r'\^\s*[\r\n]+', ' ', content)
+        clean_bat = re.sub(r'\^(?:[ \t]*\r?\n)+', ' ', content)
         for block in clean_bat.split("--new"):
-            if candidate_counter == _extract_strategy_counter(block):
+            if candidate_counter == _extract_strategy_counter(block, engine=engine):
                 return True
 
     return False
 
 
-def _find_existing_strategy(zapret_dir: Path, strategy_args: str, strategy_name: str = ""):
+def _find_existing_strategy(zapret_dir: Path, strategy_args, strategy_name: str = ""):
     return (_is_strategy_existing(zapret_dir, strategy_args, strategy_name), 0)
 
 
@@ -2730,10 +3936,37 @@ class CreateWorker(QThread):
     def stop(self):
         self._stop = True
 
+    def _save_working_bat(self, tmp_bat: Path, bat_content: str) -> str:
+        custom_num = 1
+        while (self.zapret_dir / f"custom_{custom_num}.bat").exists():
+            custom_num += 1
+        final_name = f"custom_{custom_num}.bat"
+        final_path = self.zapret_dir / final_name
+        try:
+            tmp_bat.rename(final_path)
+        except Exception:
+            try:
+                final_path.write_text(bat_content, encoding="utf-8")
+                tmp_bat.unlink()
+            except Exception:
+                pass
+        return final_name
+
     def run(self):
         self.log.emit("━" * 45, "dim")
         self.log.emit(f"  Route creation started ({self.num_configs} config(s) requested)", "white")
         self.log.emit("━" * 45, "dim")
+
+        engine = _detect_zapret_engine(self.zapret_dir)
+        exe = _find_winws_exe(self.zapret_dir)
+        if engine == 2:
+            _ensure_zapret2_user_lists(self.zapret_dir)
+            self.log.emit("  Engine: zapret2 (winws2.exe) — Lua desync suite", "dim")
+            strats: list = list(STRATEGIES_V2)
+        else:
+            self.log.emit("  Engine: zapret1 (winws.exe) — classic dpi-desync suite", "dim")
+            strats = list(STRATEGIES)
+
         targets = []
         services = []
         if self.target_discord:
@@ -2744,15 +3977,12 @@ class CreateWorker(QThread):
             services.append(("YouTube", "https://www.youtube.com/generate_204"))
         self.log.emit(f"  Target(s): {', '.join(targets)}", "dim")
 
-        # Shuffle strategies for randomness
-        strats = list(STRATEGIES)
         random.shuffle(strats)
         total = len(strats)
 
         _kill_winws()
         time.sleep(0.5)
 
-        exe = _find_winws_exe(self.zapret_dir)
         parallel = self.multi_ping and exe is not None and _winws_supports_wf_raw(exe)
         if parallel:
             self.log.emit(f"  Parallel mode: {PARALLEL_SLOTS} isolated slots", "dim")
@@ -2787,7 +4017,7 @@ class CreateWorker(QThread):
                     self.log.emit(f"  Error writing bat: {e}", "white")
                     continue
 
-                self.log.emit("  Starting winws...", "dim")
+                self.log.emit(f"  Starting {'winws2' if engine == 2 else 'winws'}...", "dim")
                 try:
                     _run_bat_admin(tmp_bat)
                 except Exception as e:
@@ -2840,20 +4070,7 @@ class CreateWorker(QThread):
                         continue
 
                     created_count += 1
-                    custom_num = 1
-                    while (self.zapret_dir / f"custom_{custom_num}.bat").exists():
-                        custom_num += 1
-                    final_name = f"custom_{custom_num}.bat"
-                    final_path = self.zapret_dir / final_name
-
-                    try:
-                        tmp_bat.rename(final_path)
-                    except Exception:
-                        try:
-                            final_path.write_text(bat_content, encoding="utf-8")
-                            tmp_bat.unlink()
-                        except Exception:
-                            pass
+                    final_name = self._save_working_bat(tmp_bat, bat_content)
 
                     self.log.emit(f"\n✅  Working config #{created_count}/{self.num_configs} found: {final_name}", "white")
                     self.log.emit(f"  Strategy: {name}", "dim")
@@ -2959,20 +4176,7 @@ class CreateWorker(QThread):
 
                     created[0] += 1
                     created_names.add(name)
-                    custom_num = 1
-                    while (self.zapret_dir / f"custom_{custom_num}.bat").exists():
-                        custom_num += 1
-                    final_name = f"custom_{custom_num}.bat"
-                    final_path = self.zapret_dir / final_name
-
-                    try:
-                        tmp_bat.rename(final_path)
-                    except Exception:
-                        try:
-                            final_path.write_text(bat_content, encoding="utf-8")
-                            tmp_bat.unlink()
-                        except Exception:
-                            pass
+                    final_name = self._save_working_bat(tmp_bat, bat_content)
 
                     self.log.emit(f"\n✅  Working config #{created[0]}/{self.num_configs} found: {final_name}", "white")
                     self.log.emit(f"  Strategy: {name}", "dim")
@@ -3012,8 +4216,13 @@ class CreateWorker(QThread):
 # ══════════════════════════════════════════════════════════════════
 
 class MainWindow(QMainWindow):
+    _bg_log_signal = pyqtSignal(str, str)
+    _bg_tg_log_signal = pyqtSignal(str, str)
+
     def __init__(self):
         super().__init__()
+        self._bg_log_signal.connect(self._log)
+        self._bg_tg_log_signal.connect(self._tg_log)
         self.setWindowTitle(APP_NAME)
         self.setFixedSize(WINDOW_W, WINDOW_H)
 
@@ -3021,6 +4230,9 @@ class MainWindow(QMainWindow):
         self._app_dir = get_app_dir()
         self._settings_dir = get_settings_dir(self._app_dir)
         self._zapret_dir = self._find_zapret_dir()
+        self._engine_version = _detect_zapret_engine(self._zapret_dir)
+        if self._engine_version == 2:
+            _ensure_zapret2_user_lists(self._zapret_dir)
         self._cfg_file = self._settings_dir / "zapret_settings.json"
         self._app_settings_file = self._settings_dir / "app_settings.json"
 
@@ -3079,7 +4291,12 @@ class MainWindow(QMainWindow):
             self._connected = True
             self._power_btn.set_state(PowerButton.STATE_ON)
             self._sync_ui()
-            self._log("Detected active winws process.", "dim")
+            self._log(f"Detected active winws{'2' if self._engine_version == 2 else ''} process.", "dim")
+        else:
+            self._log(
+                f"Engine: zapret{self._engine_version} ({'winws2.exe' if self._engine_version == 2 else 'winws.exe'})",
+                "dim",
+            )
 
         if self._auto_connect and self._current_bat:
             QTimer.singleShot(1000, self._connect)
@@ -3095,26 +4312,34 @@ class MainWindow(QMainWindow):
     def _find_zapret_dir(self) -> Path:
         """
         Find zapret directory: any folder next to exe containing
-        bat files AND bin/winws.exe (or winws.exe in root).
+        bat files AND bin/winws2.exe or bin/winws.exe (or in root).
+        Prefers zapret2 (winws2.exe) when multiple zapret folders exist.
         """
         app_dir = self._app_dir
+        skip = ("icons", "__pycache__", "build", "dist",
+                ".git", "venv", ".venv", "settings", "proxy", "scratch")
 
-        for item in sorted(app_dir.iterdir()):
-            if not item.is_dir():
-                continue
-            # Skip known non-zapret dirs
-            if item.name.lower() in ("icons", "__pycache__", "build", "dist",
-                                      ".git", "venv", ".venv", "settings"):
-                continue
+        v2_candidates: list[Path] = []
+        v1_candidates: list[Path] = []
 
+        for item in sorted(app_dir.iterdir(), reverse=True):
+            if not item.is_dir() or item.name.lower() in skip:
+                continue
             has_bats = bool(list(item.glob("*.bat")))
-            has_winws = (
-                (item / "bin" / "winws.exe").exists() or
-                (item / "winws.exe").exists()
-            )
+            if not has_bats:
+                continue
+            exe = _find_winws_exe(item)
+            if exe is None:
+                continue
+            if "winws2" in exe.name.lower():
+                v2_candidates.append(item)
+            else:
+                v1_candidates.append(item)
 
-            if has_bats and has_winws:
-                return item
+        if v2_candidates:
+            return v2_candidates[0]
+        if v1_candidates:
+            return v1_candidates[0]
 
         # Fallback: try old-style zapret/ subfolder
         base = app_dir / "zapret"
@@ -3537,6 +4762,7 @@ class MainWindow(QMainWindow):
         self._create_console.setObjectName("console")
         self._create_console.setReadOnly(True)
         self._create_console.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        self._create_console.document().setMaximumBlockCount(2000)
         right_lay.addWidget(self._create_console, 1)
 
         hlay.addWidget(right, 65)
@@ -3634,6 +4860,7 @@ class MainWindow(QMainWindow):
         self._console.setObjectName("console")
         self._console.setReadOnly(True)
         self._console.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        self._console.document().setMaximumBlockCount(2000)
         right_lay.addWidget(self._console, 1)
 
         hlay.addWidget(right, 65)
@@ -3758,6 +4985,7 @@ class MainWindow(QMainWindow):
         self._tg_console.setObjectName("console")
         self._tg_console.setReadOnly(True)
         self._tg_console.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        self._tg_console.document().setMaximumBlockCount(2000)
         left_lay.addWidget(self._tg_console, 1)
 
         hlay.addWidget(left, 35)
@@ -4687,6 +5915,7 @@ class MainWindow(QMainWindow):
 
     def _on_manual_check_finished(self, success: bool, tag: str, download_url: str = ""):
         self._btn_check_update_now.setEnabled(True)
+        self._manual_worker = None
         if success and tag:
             if is_newer_version(tag, APP_VERSION):
                 self._lbl_update_feedback.setText(f"New update found: {tag}")
@@ -4698,6 +5927,7 @@ class MainWindow(QMainWindow):
         else:
             self._lbl_update_feedback.setText("Check failed (no connection or rate limit).")
             self._lbl_update_feedback.setStyleSheet("color: #ff6666; font-size: 12px; background: transparent;")
+        gc.collect()
 
     def _start_startup_update_check(self):
         if not self._check_update:
@@ -4707,8 +5937,10 @@ class MainWindow(QMainWindow):
         self._startup_worker.start()
 
     def _on_startup_check_finished(self, success: bool, tag: str, download_url: str = ""):
+        self._startup_worker = None
         if success and tag and is_newer_version(tag, APP_VERSION):
             self._show_update_dialog(tag, download_url=download_url)
+        gc.collect()
 
     def _show_update_dialog(self, new_tag: str, download_url: str = ""):
         dlg = NewUpdateDialog(
@@ -4875,6 +6107,51 @@ class MainWindow(QMainWindow):
         s = s.split("/")[0].strip()
         return s
 
+    def _append_entries_to_lists(self, domains: list[str]) -> tuple[int, int, str | None]:
+        """Append unique domains/IPs across discovered list-general.txt files without duplicates."""
+        paths = self._get_list_general_paths()
+        if not paths:
+            return 0, 0, "Error: list-general.txt not found."
+
+        primary_existing = {e.lower() for e in self._read_list_general_entries(paths[0])}
+        primary_added = 0
+        primary_already = 0
+        ordered_candidates: list[str] = []
+        seen_candidates: set[str] = set()
+
+        for domain in domains:
+            d_clean = domain.strip()
+            if not d_clean:
+                continue
+            low = d_clean.lower()
+            if low in seen_candidates:
+                continue
+            seen_candidates.add(low)
+            ordered_candidates.append(d_clean)
+            if low in primary_existing:
+                primary_already += 1
+            else:
+                primary_added += 1
+
+        if primary_added == 0:
+            return 0, primary_already, None
+
+        for p in paths:
+            try:
+                file_existing = {e.lower() for e in self._read_list_general_entries(p)}
+                file_to_add = [d for d in ordered_candidates if d.lower() not in file_existing]
+                if not file_to_add:
+                    continue
+                content = p.read_text(encoding="utf-8", errors="ignore")
+                if content and not content.endswith("\n"):
+                    content += "\n"
+                content += "\n".join(file_to_add) + "\n"
+                p.write_text(content, encoding="utf-8")
+            except Exception as e:
+                return primary_added, primary_already, f"Error writing to {p.name}: {e}"
+
+        return primary_added, primary_already, None
+
     def _add_custom_ip(self):
         val = self._sanitize_ip_or_domain(self._inp_custom_ip.text())
         if not val:
@@ -4882,128 +6159,45 @@ class MainWindow(QMainWindow):
             self._lbl_set_ip_feedback.setStyleSheet("color: #ffaa00; font-size: 12px; background: transparent;")
             return
 
-        paths = self._get_list_general_paths()
-        if not paths:
-            self._lbl_set_ip_feedback.setText("Error: list-general.txt not found.")
+        added, _already, err = self._append_entries_to_lists([val])
+        if err:
+            self._lbl_set_ip_feedback.setText(err)
             self._lbl_set_ip_feedback.setStyleSheet("color: #ff5555; font-size: 12px; background: transparent;")
             return
-
-        existing = [e.lower() for e in self._read_list_general_entries(paths[0])]
-        if val.lower() in existing:
+        if added == 0:
             self._lbl_set_ip_feedback.setText(f"Entry '{val}' already exists in list-general.txt.")
             self._lbl_set_ip_feedback.setStyleSheet("color: #ffaa00; font-size: 12px; background: transparent;")
             return
-
-        for p in paths:
-            try:
-                content = p.read_text(encoding="utf-8", errors="ignore")
-                if content and not content.endswith("\n"):
-                    content += "\n"
-                content += val + "\n"
-                p.write_text(content, encoding="utf-8")
-            except Exception as e:
-                self._lbl_set_ip_feedback.setText(f"Error saving to {p.name}: {e}")
-                self._lbl_set_ip_feedback.setStyleSheet("color: #ff5555; font-size: 12px; background: transparent;")
-                return
 
         self._lbl_set_ip_feedback.setText(f"Successfully added '{val}' to list-general.txt")
         self._lbl_set_ip_feedback.setStyleSheet("color: #55ff55; font-size: 12px; background: transparent;")
         self._inp_custom_ip.clear()
         self._refresh_set_ip_info()
 
-    def _add_soundcloud_ips(self):
-        paths = self._get_list_general_paths()
-        if not paths:
-            self._lbl_set_ip_feedback.setText("Error: list-general.txt not found.")
+    def _add_batch_ips(self, domains: list[str], label: str):
+        added, already_count, err = self._append_entries_to_lists(domains)
+        if err:
+            self._lbl_set_ip_feedback.setText(err)
             self._lbl_set_ip_feedback.setStyleSheet("color: #ff5555; font-size: 12px; background: transparent;")
             return
-
-        existing = set(e.lower() for e in self._read_list_general_entries(paths[0]))
-        to_add = []
-        already_count = 0
-
-        for domain in SOUNDCLOUD_DOMAINS:
-            d_clean = domain.strip()
-            if not d_clean:
-                continue
-            if d_clean.lower() in existing or d_clean.lower() in [x.lower() for x in to_add]:
-                already_count += 1
-            else:
-                to_add.append(d_clean)
-                existing.add(d_clean.lower())
-
-        if not to_add:
+        if added == 0:
             self._lbl_set_ip_feedback.setText(
-                f"All SoundCloud entries already exist in list-general.txt ({already_count} entries verified)."
+                f"All {label} entries already exist in list-general.txt ({already_count} entries verified)."
             )
             self._lbl_set_ip_feedback.setStyleSheet("color: #ffaa00; font-size: 12px; background: transparent;")
             return
-
-        for p in paths:
-            try:
-                content = p.read_text(encoding="utf-8", errors="ignore")
-                if content and not content.endswith("\n"):
-                    content += "\n"
-                content += "\n".join(to_add) + "\n"
-                p.write_text(content, encoding="utf-8")
-            except Exception as e:
-                self._lbl_set_ip_feedback.setText(f"Error writing to {p.name}: {e}")
-                self._lbl_set_ip_feedback.setStyleSheet("color: #ff5555; font-size: 12px; background: transparent;")
-                return
-
-        msg = f"Added {len(to_add)} SoundCloud entries to list-general.txt"
+        msg = f"Added {added} {label} entries to list-general.txt"
         if already_count > 0:
             msg += f" ({already_count} already existed)"
         self._lbl_set_ip_feedback.setText(msg)
         self._lbl_set_ip_feedback.setStyleSheet("color: #55ff55; font-size: 12px; background: transparent;")
         self._refresh_set_ip_info()
+
+    def _add_soundcloud_ips(self):
+        self._add_batch_ips(SOUNDCLOUD_DOMAINS, "SoundCloud")
 
     def _add_speedtest_ips(self):
-        paths = self._get_list_general_paths()
-        if not paths:
-            self._lbl_set_ip_feedback.setText("Error: list-general.txt not found.")
-            self._lbl_set_ip_feedback.setStyleSheet("color: #ff5555; font-size: 12px; background: transparent;")
-            return
-
-        existing = set(e.lower() for e in self._read_list_general_entries(paths[0]))
-        to_add = []
-        already_count = 0
-
-        for domain in SPEEDTEST_DOMAINS:
-            d_clean = domain.strip()
-            if not d_clean:
-                continue
-            if d_clean.lower() in existing or d_clean.lower() in [x.lower() for x in to_add]:
-                already_count += 1
-            else:
-                to_add.append(d_clean)
-                existing.add(d_clean.lower())
-
-        if not to_add:
-            self._lbl_set_ip_feedback.setText(
-                f"All SpeedTest entries already exist in list-general.txt ({already_count} entries verified)."
-            )
-            self._lbl_set_ip_feedback.setStyleSheet("color: #ffaa00; font-size: 12px; background: transparent;")
-            return
-
-        for p in paths:
-            try:
-                content = p.read_text(encoding="utf-8", errors="ignore")
-                if content and not content.endswith("\n"):
-                    content += "\n"
-                content += "\n".join(to_add) + "\n"
-                p.write_text(content, encoding="utf-8")
-            except Exception as e:
-                self._lbl_set_ip_feedback.setText(f"Error writing to {p.name}: {e}")
-                self._lbl_set_ip_feedback.setStyleSheet("color: #ff5555; font-size: 12px; background: transparent;")
-                return
-
-        msg = f"Added {len(to_add)} SpeedTest entries to list-general.txt"
-        if already_count > 0:
-            msg += f" ({already_count} already existed)"
-        self._lbl_set_ip_feedback.setText(msg)
-        self._lbl_set_ip_feedback.setStyleSheet("color: #55ff55; font-size: 12px; background: transparent;")
-        self._refresh_set_ip_info()
+        self._add_batch_ips(SPEEDTEST_DOMAINS, "SpeedTest")
 
     def _refresh_set_ip_info(self):
         if not hasattr(self, "_txt_set_ip_preview"):
@@ -5217,7 +6411,10 @@ class MainWindow(QMainWindow):
         was_running = self._tg_manager.is_running()
         if was_running:
             self._tg_log("Applying settings and restarting proxy...", "dim")
-            self._tg_manager.restart(valid_cfg, on_error=lambda msg: self._tg_log(f"Proxy error: {msg}", "white"))
+            self._tg_manager.restart(
+                valid_cfg,
+                on_error=lambda msg: self._bg_tg_log_signal.emit(f"Proxy error: {msg}", "white"),
+            )
         else:
             self._tg_log("Settings saved successfully.", "dim")
 
@@ -5252,6 +6449,8 @@ class MainWindow(QMainWindow):
     def _on_cfproxy_test_finished(self, ok: bool, summary: str):
         self._btn_test_cfproxy.setEnabled(True)
         self._btn_test_cfproxy.setText("Test CF-Proxy")
+        self._cfproxy_test_worker = None
+        gc.collect()
 
     def _tg_start_cfworker_test(self):
         if self._cfworker_test_worker and self._cfworker_test_worker.isRunning():
@@ -5268,6 +6467,8 @@ class MainWindow(QMainWindow):
     def _on_cfworker_test_finished(self, ok: bool, summary: str):
         self._btn_test_cfworker.setEnabled(True)
         self._btn_test_cfworker.setText("Test CF Worker")
+        self._cfworker_test_worker = None
+        gc.collect()
 
     def _tg_log(self, text: str, color: str = "white"):
         COLORS = {
@@ -5327,8 +6528,12 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.activateWindow()
         self.raise_()
+        if hasattr(self, "_wallpaper_widget"):
+            self._wallpaper_widget.resume_playback()
 
     def _exit_app(self):
+        if hasattr(self, "_wallpaper_widget"):
+            self._wallpaper_widget.clear_wallpaper()
         if self._test_worker and self._test_worker.isRunning():
             self._test_worker.stop()
         if self._test_selected_worker and self._test_selected_worker.isRunning():
@@ -5339,6 +6544,15 @@ class MainWindow(QMainWindow):
             self._cfproxy_test_worker.stop()
         if hasattr(self, "_cfworker_test_worker") and self._cfworker_test_worker and self._cfworker_test_worker.isRunning():
             self._cfworker_test_worker.stop()
+        if hasattr(self, "_startup_worker") and self._startup_worker and self._startup_worker.isRunning():
+            self._startup_worker.quit()
+            self._startup_worker.wait(500)
+        if hasattr(self, "_manual_worker") and self._manual_worker and self._manual_worker.isRunning():
+            self._manual_worker.quit()
+            self._manual_worker.wait(500)
+        if hasattr(self, "_connect_worker") and self._connect_worker and self._connect_worker.isRunning():
+            self._connect_worker.quit()
+            self._connect_worker.wait(500)
         if hasattr(self, "_tg_manager"):
             self._tg_manager.stop()
         self._disconnect()
@@ -5364,6 +6578,8 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, e):
         super().showEvent(e)
+        if hasattr(self, "_wallpaper_widget"):
+            self._wallpaper_widget.resume_playback()
         self._sync_autostart_ui()
         if not self._dark_applied:
             self._dark_applied = True
@@ -5372,14 +6588,34 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        if hasattr(self, "_wallpaper_widget"):
+            self._wallpaper_widget.pause_playback()
+        gc.collect()
+
     def closeEvent(self, e):
         e.ignore()
+        if hasattr(self, "_wallpaper_widget"):
+            self._wallpaper_widget.pause_playback()
         self.hide()
         self._tray.showMessage(
             APP_NAME,
             "Minimized to tray. Click the icon to restore.",
             QSystemTrayIcon.MessageIcon.Information, 2000
         )
+        gc.collect()
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == e.Type.WindowStateChange:
+            if self.isMinimized():
+                if hasattr(self, "_wallpaper_widget"):
+                    self._wallpaper_widget.pause_playback()
+                gc.collect()
+            elif not self.isMinimized() and self.isVisible():
+                if hasattr(self, "_wallpaper_widget"):
+                    self._wallpaper_widget.resume_playback()
 
     # ── BAT files ─────────────────────────────────────────────────
 
@@ -5537,11 +6773,13 @@ class MainWindow(QMainWindow):
 
     def _on_connected(self):
         self._connected = True
+        self._connect_worker = None
         self._power_btn.set_state(PowerButton.STATE_ON)
         self._sync_ui()
         self._log(f"Connected: {self._current_bat}", "white")
 
     def _on_connect_failed(self, err: str):
+        self._connect_worker = None
         self._power_btn.set_state(PowerButton.STATE_OFF)
         self._connected = False
         self._set_status("Connection failed", "#777")
@@ -5575,7 +6813,8 @@ class MainWindow(QMainWindow):
         dot = "●" if self._connected else "○"
         state = "Connected" if self._connected else "Disconnected"
         admin = "Admin ✓" if is_admin() else "No admin"
-        self._status_bar.setText(f"  {dot} {state}   ·   {admin}   ·   {APP_NAME} v{APP_VERSION}   ·   @bpm500")
+        eng = "winws2" if getattr(self, "_engine_version", 1) == 2 else "winws"
+        self._status_bar.setText(f"  {dot} {state}   ·   {admin}   ·   {eng}   ·   {APP_NAME} v{APP_VERSION}   ·   @bpm500")
         if hasattr(self, "_color1") and hasattr(self, "_text_color"):
             dark = _is_dark_color(self._color1)
             bg_bar = _blend_color(self._color1, "#000000" if dark else "#ffffff", 0.04)
@@ -5653,11 +6892,11 @@ class MainWindow(QMainWindow):
                 )
                 for line in p.stdout:
                     if line.strip():
-                        self._log(line.strip(), "dim")
+                        self._bg_log_signal.emit(line.strip(), "dim")
                 p.wait()
-                self._log("service.bat completed.", "white")
+                self._bg_log_signal.emit("service.bat completed.", "white")
             except Exception as e:
-                self._log(f"Error: {e}", "white")
+                self._bg_log_signal.emit(f"Error: {e}", "white")
 
         threading.Thread(target=_run, daemon=True).start()
 
@@ -5721,6 +6960,8 @@ class MainWindow(QMainWindow):
         self._btn_test.style().unpolish(self._btn_test)
         self._btn_test.style().polish(self._btn_test)
         self._btn_test_selected.setEnabled(True)
+        self._test_worker = None
+        gc.collect()
 
     def _toggle_test_selected(self):
         if self._test_selected_worker and self._test_selected_worker.isRunning():
@@ -5761,6 +7002,8 @@ class MainWindow(QMainWindow):
         self._btn_test_selected.style().unpolish(self._btn_test_selected)
         self._btn_test_selected.style().polish(self._btn_test_selected)
         self._btn_test.setEnabled(True)
+        self._test_selected_worker = None
+        gc.collect()
 
     # ── Create route ──────────────────────────────────────────────
 
@@ -5769,13 +7012,10 @@ class MainWindow(QMainWindow):
             self._create_log("No zapret directory found!", "white")
             return
 
-        # Check for winws.exe
-        has_winws = (
-            (self._zapret_dir / "bin" / "winws.exe").exists() or
-            (self._zapret_dir / "winws.exe").exists()
-        )
-        if not has_winws:
-            self._create_log("winws.exe not found in zapret directory!", "white")
+        # Check for winws2.exe / winws.exe
+        exe = _find_winws_exe(self._zapret_dir)
+        if exe is None:
+            self._create_log("winws.exe / winws2.exe not found in zapret directory!", "white")
             return
 
         target_discord = self._chk_target_discord.isChecked()
@@ -5816,6 +7056,8 @@ class MainWindow(QMainWindow):
         self._chk_target_discord.setEnabled(True)
         self._chk_target_youtube.setEnabled(True)
         self._slider_num_configs.setEnabled(True)
+        self._create_worker = None
+        gc.collect()
 
     def _create_log(self, text: str, color: str = "white"):
         COLORS = {

@@ -91,7 +91,7 @@ if exist "dist\zapret++.exe" (
     echo   SUCCESS: dist\zapret++.exe
     echo.
     echo   Copy zapret++.exe somewhere and place any folder next to
-    echo   it containing bat files and bin\winws.exe.
+    echo   it containing bat files and bin\winws2.exe or bin\winws.exe.
     echo ============================================================
 ) else (
     echo ============================================================

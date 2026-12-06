@@ -10,7 +10,7 @@
 
 <br/>
 
-**GUI-оболочка для Zapret — Discord, YouTube, SoundCloud и другие заблокированные сервисы**
+**GUI-оболочка для Zapret — Discord, YouTube, SoundCloud, SpeedTest и другие заблокированные сервисы**
 
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/bpm500/zapret_pp)
 [![Python](https://img.shields.io/badge/Python-3.13%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
@@ -20,7 +20,7 @@
 <br/>
 
 > Форк [ZapretTester](https://github.com/bpm500/ZapretTester).  
-> Подключение в один клик, автоматический подбор рабочей стратегии (106+ вариантов), тест конфигов с Multi-ping, встроенный Telegram WebSocket Proxy, поддержка кастомных обоев (фото/GIF/видео), редактор списков IP/SoundCloud и автообновление exe в один клик.
+> Подключение в один клик, автоматическое определение движка (`winws2.exe` / `winws.exe`), автоподбор рабочей стратегии (106 вариантов для zapret1 и 106 Lua-стратегий для zapret2), тест конфигов с Multi-ping, встроенный Telegram WebSocket Proxy, оптимизированные обои (фото/GIF/видео), редактор списков IP/SoundCloud/SpeedTest и автообновление exe.
 
 </div>
 
@@ -39,12 +39,13 @@
 **zapret++** — это современная GUI-обёртка для [zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) и [tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy), которая превращает запуск `.bat` файлов и прокси в стильный минималистичный интерфейс. Помимо запуска готовых конфигов, программа умеет **сама генерировать и подбирать рабочие стратегии обхода DPI**, предоставляет встроенный WebSocket мост для Telegram, гибкую кастомизацию внешнего вида и автоматическое обновление.
 
 **Ключевые возможности:**
+- **Двойная поддержка движков (`zapret2 / winws2.exe` и `zapret1 / winws.exe`)** — автоматическое определение версии ядра в папке zapret при запуске, поддержка Lua-скриптов (`--lua-init`, `--lua-desync`), профилей `YouTube WS` (`ws-disorder`, `ws-fake`), `Game Filter TCP/UDP` и шаблонов `--template`/`--import`
 - **Запуск любого `.bat` конфига zapret** одним нажатием (кнопка питания с индикацией: выключено / подключение / активно)
-- **Автоматический генератор маршрутов (Create Route)** — расширенная база из **106 реальных DPI-стратегий** с генерацией от 1 до 10 рабочих `.bat` конфигов
+- **Автоматический генератор маршрутов (Create Route)** — база из **106 стратегий для zapret1** (`winws.exe`) и **106 новых Lua-стратегий для zapret2** (`winws2.exe`: `fake` + `multisplit`/`multidisorder`/`fakedsplit`/`fakeddisorder`/`hostfakesplit`, `syndata`+`wssize`, `tls_client_hello_clone`, динамический `luaexec`+`tcpseg`, `pktmod`, `oob` и `quic_upgrade`) с генерацией от 1 до 10 рабочих `.bat` конфигов
 - **Умная дедупликация** — автоматическое исключение повторяющихся стратегий и дубликатов в списках
 - **Multi-ping по умолчанию** — параллельное тестирование конфигов и создание маршрутов в 3 изолированных слотах
 - **Поддержка кастомных обоев (Set as wallpaper)** — установка любых изображений, анимированных GIF и видео без звука на фон приложения с адаптивным масштабированием без искажений
-- **Редактор списков (Set IP)** — удобное добавление доменов/IP в `list-general.txt` и кнопка быстрого добавления 27 доменов **SoundCloud** с защитой от дубликатов
+- **Редактор списков (Set IP)** — удобное добавление доменов/IP в `list-general.txt` и кнопки быстрого пакетного добавления доменов **SoundCloud** (27 доменов) и **SpeedTest** (6 доменов) с защитой от дубликатов
 - **Встроенный автоапдейтер (Auto-download)** — проверка обновлений и самообновление исполняемого файла в один клик без перехода в браузер
 - **Встроенный Telegram WebSocket Bridge Proxy (TG WS Proxy)** во вкладке **Utils** с независимым автозапуском, тестами Cloudflare Proxy / Worker и прямым открытием в Telegram
 - **Автозапуск и автоподключение** — независимый старт с Windows и авто-коннект к выбранному конфигу
@@ -57,7 +58,7 @@
 | Параметр | Требование |
 |---|---|
 | ОС | Windows 10 (1903+) / Windows 11 |
-| Права | **Администратор** (обязательно для winws.exe) |
+| Права | **Администратор** (обязательно для `winws2.exe` / `winws.exe`) |
 | Python | 3.13+ (только для запуска из исходников) |
 | Зависимости | PyQt6, psutil, requests, ping3 |
 
@@ -75,19 +76,19 @@
 
 ### Шаг 3 — Структура папок
 
-Распакуйте архив zapret рядом с программой. Название папки может быть **любым** — программа сама обнаружит папку с `.bat` файлами и `bin\winws.exe`:
+Распакуйте архив zapret рядом с программой. Название папки может быть **любым** — программа сама обнаружит папку с `.bat` файлами и `bin\winws2.exe` (или `bin\winws.exe` для zapret1):
 
 ```
 📁 Любая папка/
 ├── zapret++.exe                       ← исполняемый файл программы
 ├── 📁 settings/                        ← папка настроек и обоев (создаётся автоматически)
-└── 📁 zapret-discord-youtube-x.x.x/    ← папка zapret (имя любое)
+└── 📁 zapret-discord-youtube-x.x.x/    ← папка zapret / zapret2 (имя любое)
     ├── bin/
-    │   └── winws.exe
+    │   └── winws2.exe                 ← (или winws.exe для zapret1)
+    ├── lua/                           ← Lua-библиотеки (для zapret2)
     ├── lists/
     │   └── list-general.txt
     ├── general.bat
-    ├── discord.bat
     └── ...
 ```
 
@@ -115,7 +116,7 @@
 
 | Элемент | Назначение |
 |---|---|
-| **Create Route** | Поочередно запускает стратегии из базы **106 комбинаций** (hostfakesplit, fakedsni, sniext, autottl, badseq-increment, 5ka/max/4pda payloads, padenc/padsni TLS mods, multisplit, fake, multidisorder и др.) и тестирует доступность Discord и YouTube |
+| **Create Route** | Автоматически определяет ядро (`winws2.exe` или `winws.exe`) и запускает подбор из **106 стратегий** под нужный движок (для `zapret2`: Lua-десинк `fake`, `multisplit`, `multidisorder`, `fakedsplit`, `fakeddisorder`, `hostfakesplit`, `syndata`, `wssize`, `tls_client_hello_clone`, `luaexec`+`tcpseg`, `pktmod`, `oob` и др.) с проверкой Discord и YouTube |
 | **Количество маршрутов** | Ползунок от **1 до 10** для подбора нужного числа рабочих конфигураций |
 | **Discord / YouTube** | Выбор целевых сервисов для проверки |
 | **Stop** | Мгновенная остановка перебора |
@@ -170,6 +171,7 @@
 #### 🌐 Подраздел Set IP
 - **Добавление собственных доменов и IP**: поле ввода с кнопкой **add** для мгновенного добавления записи в `list-general.txt` zapret.
 - **Кнопка add ip SoundCloud**: добавляет полный пул из **27 доменов SoundCloud** (`soundcloud.com`, `api-v2.soundcloud.com`, `sndcdn.com`, `cf-media.sndcdn.com` и др.) в самый низ списка.
+- **Кнопка add ip SpeedTest**: добавляет необходимые домены **SpeedTest** (`speedtest.net`, `c.speedtest.net`, `speedtestcustom.com`, `usbrowserspeed.com`, `ooklaserver.net`, `cdnst.net`) в самый низ списка.
 - **Защита от дубликатов**: при попытке добавить уже существующий домен/IP программа выводит предупреждение и не засоряет файл.
 - **Live Preview**: блок предпросмотра актуального содержимого `list-general.txt`.
 
@@ -249,7 +251,7 @@ zapret_pp/
 <details>
 <summary><b>Программа не видит .bat файлы</b></summary>
 
-Программа ищет рядом с `.exe` любую папку, в которой содержатся `.bat` файлы и `bin\winws.exe`. Название папки может быть любым (например, `zapret-discord-youtube-1.10.1`), кроме служебных имён (`icons`, `build`, `dist`, `.git`).
+Программа ищет рядом с `.exe` любую папку, в которой содержатся `.bat` файлы и `bin\winws2.exe` или `bin\winws.exe`. Название папки может быть любым (например, `zapret-discord-youtube-2.0.0` или `zapret-discord-youtube-1.10.1`), кроме служебных имён (`icons`, `build`, `dist`, `.git`). При наличии нескольких папок приоритет отдаётся `zapret2` (`winws2.exe`).
 </details>
 
 <details>
