@@ -3,8 +3,10 @@ zapret++ — DPI Bypass Manager
 Fork of ZapretTester | Minimalist B&W UI
 """
 from collections import Counter
+import base64
 import ctypes
 import gc
+import hashlib
 import json
 import os
 import queue
@@ -17,13 +19,14 @@ import sys
 import threading
 import time
 import winreg
+import zlib
 from pathlib import Path
 import shutil
 import urllib.request
 from urllib.parse import urlparse
 
 import psutil
-from PyQt6.QtCore import QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QPoint, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QBrush,
@@ -59,6 +62,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpacerItem,
+    QStackedLayout,
     QSystemTrayIcon,
     QTextEdit,
     QVBoxLayout,
@@ -90,7 +94,7 @@ from tg_proxy_service import (
 # ══════════════════════════════════════════════════════════════════
 
 APP_NAME = "zapret++"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 WINDOW_W, WINDOW_H = 800, 600  # 4:3
 
 # ══════════════════════════════════════════════════════════════════
@@ -131,6 +135,30 @@ def apply_dark_titlebar(hwnd: int, dark: bool = True):
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), 4)
     except Exception:
         pass
+
+
+_ABOUT_NOTE_ENC = (
+    "xkobsFs3tSBgbLgSuki4mHMynPfG26UGa/84KRsMh9SbZKKYea4TQLjGmMmRyJ+LQ7+dAkdC6Cm4"
+    "jxvQHDBcDA6/HJht+Ld/Qck38WIWJuMaIKRyEbCJimloRPkteeo42v6+Vj1okACR2UTZsGUKwsZU"
+    "DVGGeE1Swrp8P3NTRhfH/DUDXdgTUXr193m05ck7Y6QJ35Onq/vQDUocVna5Axf4uEYWZTDnGeL3"
+    "E0y3sVeMepmuuWsq+2/x4Yw6+mYHcVPwiYqBx0oh5ckqzT3NqITY+zCucRhn1/NvCbjkKI0/jRbJ"
+    "NYc2pSC7xJfBPp790Afq1SVINT2fDbcuSYg7/v3iAn/JD/pXdcbBN5Oip+aURtnGTlsj0MA7tyvw"
+    "KSSZpGdvXRDjY6laMV+Rtz8uCUzi9jc6t42yQSaPqC+7O2Rvk1plrw6BmYIA3L5hnaKfikqZ5Swz"
+    "2COkbvyRzhMlKrRgxK43gPvNoW02J0op4DSzbHABHztnSCJ4cD3n1lH542L0oRbF0f/FneBxdilB"
+    "8rpNFV907Yd7MNtIcr/hzWioAQ=="
+)
+
+
+def _decode_about_note() -> str:
+    raw = base64.b64decode(_ABOUT_NOTE_ENC)
+    seed = b"zpp_about_note_v1"
+    stream = bytearray()
+    ctr = 0
+    while len(stream) < len(raw):
+        stream.extend(hashlib.sha256(seed + ctr.to_bytes(4, "little")).digest())
+        ctr += 1
+    dec = bytes(b ^ stream[i] for i, b in enumerate(raw))
+    return zlib.decompress(dec).decode("utf-8")
 
 
 # ── winws management ─────────────────────────────────────────────
@@ -4229,6 +4257,8 @@ class MainWindow(QMainWindow):
         # Paths
         self._app_dir = get_app_dir()
         self._settings_dir = get_settings_dir(self._app_dir)
+        self._preferred_engine: int | None = None
+        self._zapret_engines: dict[int, Path] = {}
         self._zapret_dir = self._find_zapret_dir()
         self._engine_version = _detect_zapret_engine(self._zapret_dir)
         if self._engine_version == 2:
@@ -4307,42 +4337,74 @@ class MainWindow(QMainWindow):
         if self._check_update:
             QTimer.singleShot(1500, self._start_startup_update_check)
 
-    # ── Zapret dir detection (reworked) ───────────────────────────
+    # ── Zapret dir detection (reworked + dual-core) ──────────────
 
-    def _find_zapret_dir(self) -> Path:
+    def _discover_zapret_dirs(self) -> dict[int, Path]:
         """
-        Find zapret directory: any folder next to exe containing
-        bat files AND bin/winws2.exe or bin/winws.exe (or in root).
-        Prefers zapret2 (winws2.exe) when multiple zapret folders exist.
+        Discover available zapret directories (winws = 1, winws2 = 2) next to exe
+        and inside zapret/ subfolder. Prefers directories with .bat configs,
+        then newest name descending per engine version.
         """
         app_dir = self._app_dir
         skip = ("icons", "__pycache__", "build", "dist",
                 ".git", "venv", ".venv", "settings", "proxy", "scratch")
 
-        v2_candidates: list[Path] = []
-        v1_candidates: list[Path] = []
+        candidates: list[Path] = []
+        if app_dir.exists():
+            for item in app_dir.iterdir():
+                if not item.is_dir() or item.name.lower() in skip:
+                    continue
+                candidates.append(item)
 
-        for item in sorted(app_dir.iterdir(), reverse=True):
-            if not item.is_dir() or item.name.lower() in skip:
+        base = app_dir / "zapret"
+        if base.exists() and base.is_dir():
+            for sub in base.iterdir():
+                if sub.is_dir() and sub.name.lower() not in skip:
+                    candidates.append(sub)
+
+        grouped: dict[int, list[tuple[bool, str, Path]]] = {1: [], 2: []}
+        seen: set[Path] = set()
+        for item in candidates:
+            try:
+                resolved = item.resolve()
+            except Exception:
+                resolved = item
+            if resolved in seen:
                 continue
-            has_bats = bool(list(item.glob("*.bat")))
-            if not has_bats:
-                continue
+            seen.add(resolved)
             exe = _find_winws_exe(item)
             if exe is None:
                 continue
-            if "winws2" in exe.name.lower():
-                v2_candidates.append(item)
-            else:
-                v1_candidates.append(item)
+            has_bats = any(
+                f.name.lower() != "service.bat" and not f.name.lower().startswith("_test_custom_")
+                for f in item.glob("*.bat")
+            )
+            ver = 2 if "winws2" in exe.name.lower() else 1
+            grouped[ver].append((has_bats, item.name.lower(), item))
 
-        if v2_candidates:
-            return v2_candidates[0]
-        if v1_candidates:
-            return v1_candidates[0]
+        engines: dict[int, Path] = {}
+        for ver in (1, 2):
+            if grouped[ver]:
+                grouped[ver].sort(key=lambda x: (x[0], x[1]), reverse=True)
+                engines[ver] = grouped[ver][0][2]
+        return engines
+
+    def _find_zapret_dir(self) -> Path:
+        """
+        Find zapret directory: discovers both winws (1) and winws2 (2) folders
+        side-by-side next to the exe. Honors preferred_engine if available,
+        otherwise prefers zapret2 (winws2.exe) when present.
+        """
+        self._zapret_engines = self._discover_zapret_dirs()
+        if self._preferred_engine in self._zapret_engines:
+            return self._zapret_engines[self._preferred_engine]
+        if 2 in self._zapret_engines:
+            return self._zapret_engines[2]
+        if 1 in self._zapret_engines:
+            return self._zapret_engines[1]
 
         # Fallback: try old-style zapret/ subfolder
-        base = app_dir / "zapret"
+        base = self._app_dir / "zapret"
         if base.exists():
             if list(base.glob("*.bat")):
                 return base
@@ -4372,6 +4434,16 @@ class MainWindow(QMainWindow):
                 self._auto_start = d.get("auto_start", False)
                 self._tg_auto_connect = d.get("tg_auto_connect", False)
                 self._multi_ping = d.get("multi_ping", True)
+                pref_raw = d.get("preferred_engine")
+                if pref_raw in ("winws2", 2, "2"):
+                    self._preferred_engine = 2
+                elif pref_raw in ("winws", 1, "1"):
+                    self._preferred_engine = 1
+                if self._preferred_engine in self._zapret_engines:
+                    self._zapret_dir = self._zapret_engines[self._preferred_engine]
+                    self._engine_version = self._preferred_engine
+                    if self._engine_version == 2:
+                        _ensure_zapret2_user_lists(self._zapret_dir)
                 self._apply_auto_start()
                 if target_file == legacy_file:
                     self._save_settings()
@@ -4392,6 +4464,7 @@ class MainWindow(QMainWindow):
                     "auto_start": self._auto_start,
                     "tg_auto_connect": self._tg_auto_connect,
                     "multi_ping": self._multi_ping,
+                    "preferred_engine": "winws2" if self._engine_version == 2 else "winws",
                 }, ensure_ascii=False, indent=2),
                 encoding="utf-8"
             )
@@ -4506,9 +4579,15 @@ class MainWindow(QMainWindow):
         self._pg_test.setVisible(False)
         self._pg_utils.setVisible(False)
         self._pg_app_settings.setVisible(True)
+        self._about_click_count = 0
+        if hasattr(self, "_settings_stack"):
+            self._settings_stack.setCurrentIndex(0)
         self._switch_app_settings(0)
 
     def _close_app_settings(self):
+        self._about_click_count = 0
+        if hasattr(self, "_settings_stack"):
+            self._settings_stack.setCurrentIndex(0)
         self._pg_app_settings.setVisible(False)
         self._tab_bar.setVisible(True)
         self._switch(0)
@@ -4588,7 +4667,7 @@ class MainWindow(QMainWindow):
         opts_lay.addWidget(opt_lbl)
 
         chk_row = QHBoxLayout()
-        chk_row.setSpacing(16)
+        chk_row.setSpacing(12)
         self._chk_autostart = QCheckBox("Autostart")
         self._chk_autostart.setChecked(self._auto_start)
         self._chk_autostart.toggled.connect(self._on_autostart_changed)
@@ -4599,12 +4678,22 @@ class MainWindow(QMainWindow):
 
         self._btn_settings = QPushButton("settings")
         self._btn_settings.setObjectName("actionBtn")
+        self._btn_settings.setFixedSize(92, 34)
         self._btn_settings.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self._btn_settings.clicked.connect(self._open_app_settings)
+
+        eng_text = "winws2" if self._engine_version == 2 else "winws"
+        self._btn_engine = QPushButton(eng_text)
+        self._btn_engine.setObjectName("actionBtn")
+        self._btn_engine.setFixedSize(92, 34)
+        self._btn_engine.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._btn_engine.clicked.connect(self._on_engine_btn_clicked)
 
         chk_row.addWidget(self._chk_autostart)
         chk_row.addWidget(self._chk_autoconnect)
         chk_row.addWidget(self._btn_settings)
+        chk_row.addSpacing(4)
+        chk_row.addWidget(self._btn_engine)
         chk_row.addStretch()
         opts_lay.addLayout(chk_row)
 
@@ -5241,6 +5330,11 @@ class MainWindow(QMainWindow):
     # ══════════════════════════════════════════════════════════════
 
     def _build_app_settings_page(self) -> QWidget:
+        self._about_click_count = 0
+        outer = QWidget()
+        self._settings_stack = QStackedLayout(outer)
+        self._settings_stack.setContentsMargins(0, 0, 0, 0)
+
         w = QWidget()
         hlay = QHBoxLayout(w)
         hlay.setContentsMargins(0, 0, 0, 0)
@@ -5278,7 +5372,7 @@ class MainWindow(QMainWindow):
         self._side_tab_ui.clicked.connect(lambda: self._switch_app_settings(0))
         self._side_tab_set_ip.clicked.connect(lambda: self._switch_app_settings(1))
         self._side_tab_update.clicked.connect(lambda: self._switch_app_settings(2))
-        self._side_tab_about.clicked.connect(lambda: self._switch_app_settings(3))
+        self._side_tab_about.clicked.connect(self._on_about_tab_clicked)
 
         left_lay.addWidget(self._side_tab_ui)
         left_lay.addWidget(self._side_tab_set_ip)
@@ -5311,7 +5405,53 @@ class MainWindow(QMainWindow):
         right_lay.addWidget(self._subpage_about, 1)
 
         hlay.addWidget(right, 1)
-        return w
+        self._settings_main_view = w
+
+        # ── Centered note view (unlocked after 3 About clicks) ──
+        egg = QWidget()
+        egg.setObjectName("panelRight")
+        egg_lay = QVBoxLayout(egg)
+        egg_lay.setContentsMargins(14, 14, 14, 14)
+        egg_lay.setSpacing(0)
+
+        top_bar = QHBoxLayout()
+        top_bar.setContentsMargins(0, 0, 0, 0)
+        self._btn_easter_back = QPushButton("← back")
+        self._btn_easter_back.setObjectName("actionBtn")
+        self._btn_easter_back.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._btn_easter_back.setFixedSize(152, 34)
+        self._btn_easter_back.clicked.connect(self._close_easter_egg)
+        top_bar.addWidget(self._btn_easter_back)
+        top_bar.addStretch(1)
+        egg_lay.addLayout(top_bar)
+
+        egg_lay.addStretch(1)
+
+        self._lbl_easter_egg = QLabel("")
+        self._lbl_easter_egg.setWordWrap(True)
+        self._lbl_easter_egg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_easter_egg.setFixedWidth(640)
+        self._lbl_easter_egg.setContentsMargins(20, 12, 20, 12)
+        self._lbl_easter_egg.setSizePolicy(
+            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.MinimumExpanding,
+        )
+        self._lbl_easter_egg.setStyleSheet(
+            "font-size: 14px; font-weight: 400; background: transparent;"
+        )
+        center_row = QHBoxLayout()
+        center_row.setContentsMargins(0, 0, 0, 0)
+        center_row.addStretch(1)
+        center_row.addWidget(self._lbl_easter_egg)
+        center_row.addStretch(1)
+        egg_lay.addLayout(center_row)
+
+        egg_lay.addStretch(1)
+        self._easter_egg_view = egg
+
+        self._settings_stack.addWidget(self._settings_main_view)
+        self._settings_stack.addWidget(self._easter_egg_view)
+        return outer
 
     def _mk_side_tab(self, text: str) -> QPushButton:
         b = QPushButton(text)
@@ -5321,7 +5461,27 @@ class MainWindow(QMainWindow):
         b.setFixedHeight(38)
         return b
 
-    def _switch_app_settings(self, idx: int):
+    def _on_about_tab_clicked(self):
+        self._about_click_count += 1
+        if self._about_click_count >= 3:
+            self._about_click_count = 0
+            note = _decode_about_note()
+            self._lbl_easter_egg.setText(note)
+            w = max(self._lbl_easter_egg.width(), 640)
+            h = self._lbl_easter_egg.heightForWidth(w)
+            self._lbl_easter_egg.setMinimumHeight(max(h + 16, self._lbl_easter_egg.sizeHint().height()))
+            self._settings_stack.setCurrentIndex(1)
+            return
+        self._switch_app_settings(3, reset_about=False)
+
+    def _close_easter_egg(self):
+        self._about_click_count = 0
+        self._settings_stack.setCurrentIndex(0)
+        self._switch_app_settings(3, reset_about=False)
+
+    def _switch_app_settings(self, idx: int, reset_about: bool = True):
+        if reset_about:
+            self._about_click_count = 0
         self._subpage_ui.setVisible(idx == 0)
         self._subpage_set_ip.setVisible(idx == 1)
         self._subpage_update.setVisible(idx == 2)
@@ -6667,6 +6827,8 @@ class MainWindow(QMainWindow):
         elif self._bat_files:
             self._current_bat = self._bat_files[0]
             self._config_list.setCurrentRow(0)
+        else:
+            self._current_bat = None
 
         self._config_list.blockSignals(False)
         self._update_selected_label()
@@ -6699,23 +6861,120 @@ class MainWindow(QMainWindow):
             self._selected_lbl.setText("No config selected")
 
     def _on_config_context_menu(self, pos):
-        """Show context menu on right-click in config list."""
-        item = self._config_list.itemAt(pos)
-        if not item:
-            return
-        self._config_list.setCurrentItem(item)
-        fname = item.data(Qt.ItemDataRole.UserRole) or item.text()
-        for m in ["🥇 ", "🥈 ", "🥉 "]:
-            if fname.startswith(m):
-                fname = fname[len(m):]
-
+        """Show context menu on right-click in config list (works on empty area too)."""
         menu = QMenu(self)
         menu.setStyleSheet(self._current_stylesheet)
-        clean_name = fname.replace(".bat", "")
-        delete_action = QAction(f'Delete "{clean_name}"', self)
-        delete_action.triggered.connect(lambda: self._delete_config(fname))
-        menu.addAction(delete_action)
+
+        refresh_action = QAction("Refresh", self)
+        refresh_action.triggered.connect(self._refresh_configs_and_engines)
+        menu.addAction(refresh_action)
+
+        item = self._config_list.itemAt(pos)
+        if item:
+            self._config_list.setCurrentItem(item)
+            fname = item.data(Qt.ItemDataRole.UserRole) or item.text()
+            for m in ["🥇 ", "🥈 ", "🥉 "]:
+                if fname.startswith(m):
+                    fname = fname[len(m):]
+            menu.addSeparator()
+            clean_name = fname.replace(".bat", "")
+            delete_action = QAction(f'Delete "{clean_name}"', self)
+            delete_action.triggered.connect(lambda: self._delete_config(fname))
+            menu.addAction(delete_action)
+
         menu.exec(self._config_list.mapToGlobal(pos))
+
+    def _update_engine_btn(self):
+        if not hasattr(self, "_btn_engine"):
+            return
+        eng_text = "winws2" if self._engine_version == 2 else "winws"
+        self._btn_engine.setText(eng_text)
+        if len(getattr(self, "_zapret_engines", {})) >= 2:
+            self._btn_engine.setToolTip("Click to switch core (winws / winws2)")
+        else:
+            self._btn_engine.setToolTip(f"Active core: {eng_text}")
+
+    def _on_engine_btn_clicked(self):
+        self._zapret_engines = self._discover_zapret_dirs()
+        self._update_engine_btn()
+        if len(self._zapret_engines) < 2:
+            return
+        menu = QMenu(self)
+        menu.setStyleSheet(self._current_stylesheet)
+        menu.setMinimumWidth(self._btn_engine.width())
+        for ver in (2, 1):
+            if ver not in self._zapret_engines:
+                continue
+            name = "winws2" if ver == 2 else "winws"
+            prefix = "● " if ver == self._engine_version else "○ "
+            act = QAction(f"{prefix}{name}", self)
+            act.triggered.connect(lambda _chk=False, v=ver: self._switch_engine(v))
+            menu.addAction(act)
+        menu.adjustSize()
+        sz = menu.sizeHint()
+        popup_pos = self._btn_engine.mapToGlobal(QPoint(0, -sz.height() - 4))
+        menu.exec(popup_pos)
+
+    def _switch_engine(self, target_engine: int):
+        self._zapret_engines = self._discover_zapret_dirs()
+        if target_engine not in self._zapret_engines:
+            return
+        # Always stop active/pending winws process and reset power state cleanly
+        if (
+            self._connected
+            or self._power_btn.state != PowerButton.STATE_OFF
+            or _is_winws_running()
+        ):
+            self._disconnect()
+
+        self._zapret_dir = self._zapret_engines[target_engine]
+        self._engine_version = target_engine
+        self._preferred_engine = target_engine
+        if self._engine_version == 2:
+            _ensure_zapret2_user_lists(self._zapret_dir)
+
+        self._bat_files = []
+        self._bat_ranks = {}
+        self._current_bat = None
+        self._load_bat_files()
+        self._update_engine_btn()
+        self._refresh_statusbar()
+        self._save_settings()
+        eng_name = "winws2" if target_engine == 2 else "winws"
+        self._log(f"Switched core to {eng_name} ({self._zapret_dir.name}).", "white")
+
+    def _refresh_configs_and_engines(self):
+        """Re-scan folders next to exe and reload config list."""
+        self._zapret_engines = self._discover_zapret_dirs()
+        if self._zapret_engines:
+            current_known = any(
+                self._zapret_dir == p for p in self._zapret_engines.values()
+            )
+            if not current_known:
+                if self._preferred_engine in self._zapret_engines:
+                    chosen = self._preferred_engine
+                elif 2 in self._zapret_engines:
+                    chosen = 2
+                else:
+                    chosen = 1
+                self._zapret_dir = self._zapret_engines[chosen]
+                self._engine_version = chosen
+            else:
+                self._engine_version = _detect_zapret_engine(self._zapret_dir)
+            if self._engine_version == 2:
+                _ensure_zapret2_user_lists(self._zapret_dir)
+        else:
+            self._engine_version = _detect_zapret_engine(self._zapret_dir)
+
+        self._load_bat_files()
+        self._update_engine_btn()
+        self._refresh_statusbar()
+        self._save_settings()
+        eng_name = "winws2" if self._engine_version == 2 else "winws"
+        self._log(
+            f"Refreshed ({eng_name}): {len(self._bat_files)} config(s) in {self._zapret_dir.name}.",
+            "dim",
+        )
 
     def _delete_config(self, fname: str):
         """Delete a .bat config file and reload list."""
@@ -6813,8 +7072,7 @@ class MainWindow(QMainWindow):
         dot = "●" if self._connected else "○"
         state = "Connected" if self._connected else "Disconnected"
         admin = "Admin ✓" if is_admin() else "No admin"
-        eng = "winws2" if getattr(self, "_engine_version", 1) == 2 else "winws"
-        self._status_bar.setText(f"  {dot} {state}   ·   {admin}   ·   {eng}   ·   {APP_NAME} v{APP_VERSION}   ·   @bpm500")
+        self._status_bar.setText(f"  {dot} {state}   ·   {admin}   ·   {APP_NAME} v{APP_VERSION}   ·   @bpm500")
         if hasattr(self, "_color1") and hasattr(self, "_text_color"):
             dark = _is_dark_color(self._color1)
             bg_bar = _blend_color(self._color1, "#000000" if dark else "#ffffff", 0.04)
