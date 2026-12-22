@@ -70,7 +70,7 @@ from PyQt6.QtWidgets import (
 )
 
 try:
-    from PyQt6.QtMultimedia import QMediaPlayer, QVideoFrame, QVideoSink
+    from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
     HAS_MULTIMEDIA = True
 except Exception:
     HAS_MULTIMEDIA = False
@@ -94,7 +94,7 @@ from tg_proxy_service import (
 # ══════════════════════════════════════════════════════════════════
 
 APP_NAME = "zapret++"
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 WINDOW_W, WINDOW_H = 800, 600  # 4:3
 
 # ══════════════════════════════════════════════════════════════════
@@ -159,6 +159,15 @@ def _decode_about_note() -> str:
         ctr += 1
     dec = bytes(b ^ stream[i] for i, b in enumerate(raw))
     return zlib.decompress(dec).decode("utf-8")
+
+
+_ABOUT_RES_ID = "Cx1ROKhG9TA="
+
+
+def _decode_about_res() -> str:
+    raw = base64.b64decode(_ABOUT_RES_ID)
+    key = hashlib.sha256(b"zpp_about_res_v1").digest()
+    return bytes(b ^ key[i] for i, b in enumerate(raw)).decode("utf-8")
 
 
 # ── winws management ─────────────────────────────────────────────
@@ -4585,6 +4594,7 @@ class MainWindow(QMainWindow):
         self._switch_app_settings(0)
 
     def _close_app_settings(self):
+        self._stop_panel_res()
         self._about_click_count = 0
         if hasattr(self, "_settings_stack"):
             self._settings_stack.setCurrentIndex(0)
@@ -4905,18 +4915,6 @@ class MainWindow(QMainWindow):
         self._btn_clear.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self._btn_clear.clicked.connect(self._console_clear)
         left_lay.addWidget(self._btn_clear)
-
-        left_lay.addSpacing(6)
-
-        opt_lbl = QLabel("OPTIONS")
-        opt_lbl.setObjectName("sectionLbl")
-        left_lay.addWidget(opt_lbl)
-
-        self._chk_multi_ping = QCheckBox("Multi-ping")
-        self._chk_multi_ping.setChecked(self._multi_ping)
-        self._chk_multi_ping.setToolTip("Test 3 configs simultaneously in parallel slots")
-        self._chk_multi_ping.toggled.connect(self._on_multi_ping_toggled)
-        left_lay.addWidget(self._chk_multi_ping)
 
         left_lay.addSpacing(10)
 
@@ -5366,16 +5364,19 @@ class MainWindow(QMainWindow):
         # Category tabs (vertical)
         self._side_tab_ui = self._mk_side_tab("UI")
         self._side_tab_set_ip = self._mk_side_tab("Set IP")
+        self._side_tab_options = self._mk_side_tab("Options")
         self._side_tab_update = self._mk_side_tab("Update")
         self._side_tab_about = self._mk_side_tab("About")
 
         self._side_tab_ui.clicked.connect(lambda: self._switch_app_settings(0))
         self._side_tab_set_ip.clicked.connect(lambda: self._switch_app_settings(1))
-        self._side_tab_update.clicked.connect(lambda: self._switch_app_settings(2))
+        self._side_tab_options.clicked.connect(lambda: self._switch_app_settings(2))
+        self._side_tab_update.clicked.connect(lambda: self._switch_app_settings(3))
         self._side_tab_about.clicked.connect(self._on_about_tab_clicked)
 
         left_lay.addWidget(self._side_tab_ui)
         left_lay.addWidget(self._side_tab_set_ip)
+        left_lay.addWidget(self._side_tab_options)
         left_lay.addWidget(self._side_tab_update)
         left_lay.addStretch()
         left_lay.addWidget(self._side_tab_about)
@@ -5396,11 +5397,13 @@ class MainWindow(QMainWindow):
 
         self._subpage_ui = self._build_settings_ui_subpage()
         self._subpage_set_ip = self._build_settings_set_ip_subpage()
+        self._subpage_options = self._build_settings_options_subpage()
         self._subpage_update = self._build_settings_update_subpage()
         self._subpage_about = self._build_settings_about_subpage()
 
         right_lay.addWidget(self._subpage_ui, 1)
         right_lay.addWidget(self._subpage_set_ip, 1)
+        right_lay.addWidget(self._subpage_options, 1)
         right_lay.addWidget(self._subpage_update, 1)
         right_lay.addWidget(self._subpage_about, 1)
 
@@ -5461,6 +5464,57 @@ class MainWindow(QMainWindow):
         b.setFixedHeight(38)
         return b
 
+    def _find_about_res(self) -> Path | None:
+        try:
+            name = _decode_about_res()
+        except Exception:
+            return None
+        for cand in (Path(resource_path(name)), self._app_dir / name, self._settings_dir / name):
+            try:
+                if cand.is_file():
+                    return cand
+            except Exception:
+                continue
+        return None
+
+    def _start_panel_res(self):
+        self._stop_panel_res()
+        if not HAS_MULTIMEDIA:
+            return
+        res = self._find_about_res()
+        if res is None:
+            return
+        try:
+            out = QAudioOutput(self)
+            out.setVolume(0.1)
+            player = QMediaPlayer(self)
+            player.setAudioOutput(out)
+            player.setLoops(QMediaPlayer.Loops.Infinite)
+            player.setSource(QUrl.fromLocalFile(str(res.resolve())))
+            self._res_out = out
+            self._res_player = player
+            player.play()
+        except Exception:
+            self._stop_panel_res()
+
+    def _stop_panel_res(self):
+        player = getattr(self, "_res_player", None)
+        out = getattr(self, "_res_out", None)
+        self._res_player = None
+        self._res_out = None
+        if player is not None:
+            try:
+                player.stop()
+                player.setSource(QUrl())
+                player.deleteLater()
+            except Exception:
+                pass
+        if out is not None:
+            try:
+                out.deleteLater()
+            except Exception:
+                pass
+
     def _on_about_tab_clicked(self):
         self._about_click_count += 1
         if self._about_click_count >= 3:
@@ -5471,27 +5525,78 @@ class MainWindow(QMainWindow):
             h = self._lbl_easter_egg.heightForWidth(w)
             self._lbl_easter_egg.setMinimumHeight(max(h + 16, self._lbl_easter_egg.sizeHint().height()))
             self._settings_stack.setCurrentIndex(1)
+            self._start_panel_res()
             return
-        self._switch_app_settings(3, reset_about=False)
+        self._switch_app_settings(4, reset_about=False)
 
     def _close_easter_egg(self):
+        self._stop_panel_res()
         self._about_click_count = 0
         self._settings_stack.setCurrentIndex(0)
-        self._switch_app_settings(3, reset_about=False)
+        self._switch_app_settings(4, reset_about=False)
 
     def _switch_app_settings(self, idx: int, reset_about: bool = True):
         if reset_about:
             self._about_click_count = 0
         self._subpage_ui.setVisible(idx == 0)
         self._subpage_set_ip.setVisible(idx == 1)
-        self._subpage_update.setVisible(idx == 2)
-        self._subpage_about.setVisible(idx == 3)
-        for i, b in enumerate([self._side_tab_ui, self._side_tab_set_ip, self._side_tab_update, self._side_tab_about]):
+        self._subpage_options.setVisible(idx == 2)
+        self._subpage_update.setVisible(idx == 3)
+        self._subpage_about.setVisible(idx == 4)
+        for i, b in enumerate([
+            self._side_tab_ui,
+            self._side_tab_set_ip,
+            self._side_tab_options,
+            self._side_tab_update,
+            self._side_tab_about,
+        ]):
             b.setProperty("active", "true" if i == idx else "false")
             b.style().unpolish(b)
             b.style().polish(b)
         if idx == 1:
             self._refresh_set_ip_info()
+
+    def _build_settings_options_subpage(self) -> QWidget:
+        w = QWidget()
+        vlay = QVBoxLayout(w)
+        vlay.setContentsMargins(0, 0, 0, 0)
+        vlay.setSpacing(18)
+
+        lbl = QLabel("OPTIONS")
+        lbl.setObjectName("sectionLbl")
+        vlay.addWidget(lbl)
+
+        mp_box = QWidget()
+        mp_lay = QVBoxLayout(mp_box)
+        mp_lay.setContentsMargins(0, 0, 0, 0)
+        mp_lay.setSpacing(6)
+
+        mp_top = QHBoxLayout()
+        mp_top.setSpacing(14)
+
+        mp_title = QLabel("multi-ping")
+        mp_title.setStyleSheet("font-size: 13px; font-weight: 600; background: transparent; min-width: 105px;")
+
+        self._switch_multi_ping = ToggleSwitch(checked=self._multi_ping)
+        self._switch_multi_ping.set_colors(self._color2, self._color1)
+        self._switch_multi_ping.toggled.connect(self._on_multi_ping_toggled)
+
+        self._lbl_multi_ping_state = QLabel("Enabled" if self._multi_ping else "Disabled")
+        self._lbl_multi_ping_state.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
+
+        mp_top.addWidget(mp_title)
+        mp_top.addWidget(self._switch_multi_ping)
+        mp_top.addWidget(self._lbl_multi_ping_state)
+        mp_top.addStretch()
+        mp_lay.addLayout(mp_top)
+
+        mp_desc = QLabel("Test 3 configs simultaneously in parallel slots.")
+        mp_desc.setObjectName("infoLbl")
+        mp_lay.addWidget(mp_desc)
+        vlay.addWidget(mp_box)
+
+        vlay.addStretch()
+        return w
 
     def _build_settings_ui_subpage(self) -> QWidget:
         w = QWidget()
@@ -6033,6 +6138,8 @@ class MainWindow(QMainWindow):
         self._update_color_previews()
         if hasattr(self, "_wallpaper_widget"):
             self._wallpaper_widget.set_base_color(self._color1)
+        if hasattr(self, "_switch_multi_ping"):
+            self._switch_multi_ping.set_colors(self._color2, self._color1)
         if hasattr(self, "_switch_check_update"):
             self._switch_check_update.set_colors(self._color2, self._color1)
         if hasattr(self, "_switch_auto_download"):
@@ -6740,6 +6847,13 @@ class MainWindow(QMainWindow):
         super().showEvent(e)
         if hasattr(self, "_wallpaper_widget"):
             self._wallpaper_widget.resume_playback()
+        if (
+            hasattr(self, "_pg_app_settings")
+            and hasattr(self, "_settings_stack")
+            and self._pg_app_settings.isVisible()
+            and self._settings_stack.currentIndex() == 1
+        ):
+            self._start_panel_res()
         self._sync_autostart_ui()
         if not self._dark_applied:
             self._dark_applied = True
@@ -6752,12 +6866,14 @@ class MainWindow(QMainWindow):
         super().hideEvent(e)
         if hasattr(self, "_wallpaper_widget"):
             self._wallpaper_widget.pause_playback()
+        self._stop_panel_res()
         gc.collect()
 
     def closeEvent(self, e):
         e.ignore()
         if hasattr(self, "_wallpaper_widget"):
             self._wallpaper_widget.pause_playback()
+        self._stop_panel_res()
         self.hide()
         self._tray.showMessage(
             APP_NAME,
@@ -6772,10 +6888,18 @@ class MainWindow(QMainWindow):
             if self.isMinimized():
                 if hasattr(self, "_wallpaper_widget"):
                     self._wallpaper_widget.pause_playback()
+                self._stop_panel_res()
                 gc.collect()
             elif not self.isMinimized() and self.isVisible():
                 if hasattr(self, "_wallpaper_widget"):
                     self._wallpaper_widget.resume_playback()
+                if (
+                    hasattr(self, "_pg_app_settings")
+                    and hasattr(self, "_settings_stack")
+                    and self._pg_app_settings.isVisible()
+                    and self._settings_stack.currentIndex() == 1
+                ):
+                    self._start_panel_res()
 
     # ── BAT files ─────────────────────────────────────────────────
 
@@ -7126,6 +7250,8 @@ class MainWindow(QMainWindow):
 
     def _on_multi_ping_toggled(self, checked: bool):
         self._multi_ping = checked
+        if hasattr(self, "_lbl_multi_ping_state"):
+            self._lbl_multi_ping_state.setText("Enabled" if checked else "Disabled")
         self._save_settings()
         self._log(f"Multi-ping {'enabled (3 configs)' if checked else 'disabled (sequential)'}", "dim")
 

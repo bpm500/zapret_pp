@@ -32,3 +32,6 @@ env/
 Thumbs.db
 Desktop.ini
 
+# Local assets
+*.ogg
+
