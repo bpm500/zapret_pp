@@ -79,11 +79,40 @@ if not exist "icons\off.png"     echo WARNING: icons\off.png not found
 if not exist "icons\pending.png" echo WARNING: icons\pending.png not found
 echo.
 
-:: Build
-echo [3/3] Building EXE...
+:: Build Rust VPN engine & sign embedded VPN binaries before bundling into 1 EXE
+if exist "rust-tunnel\Cargo.toml" (
+    where cargo >nul 2>&1
+    if not errorlevel 1 (
+        echo [2/4] Building Rust VPN tunnel engine...
+        pushd rust-tunnel
+        cargo build --release --offline
+        if errorlevel 1 cargo build --release
+        if exist "target\release\rust-tunnel.exe" copy /y "target\release\rust-tunnel.exe" "rust-tunnel.exe" >nul
+        popd
+        echo.
+    )
+)
+
+if exist "scripts\sign.ps1" (
+    echo [2.5/4] Signing embedded VPN core binaries...
+    powershell -ExecutionPolicy Bypass -File "scripts\sign.ps1" "rust-tunnel\rust-tunnel.exe" "rust-tunnel\xray.exe"
+    echo.
+)
+
+:: Build single standalone EXE (bundles icons, flags, rust-tunnel.exe, xray.exe, wintun.dll, geoip/geosite)
+echo [3/4] Building single standalone EXE...
 echo.
 %PYCMD% -m PyInstaller zapret_pp.spec --clean --noconfirm
 echo.
+
+:: Sign final zapret++.exe
+if exist "scripts\sign.ps1" (
+    if exist "dist\zapret++.exe" (
+        echo [4/4] Signing dist\zapret++.exe...
+        powershell -ExecutionPolicy Bypass -File "scripts\sign.ps1" "dist\zapret++.exe"
+        echo.
+    )
+)
 
 :: Result
 if exist "dist\zapret++.exe" (

@@ -4,6 +4,6 @@
   "color2": "#ffffff",
   "text_color": "#e0e0e0",
   "check_update": true,
-  "auto_download": false,
+  "auto_download": true,
   "wallpaper": null
 }

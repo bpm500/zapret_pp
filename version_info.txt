@@ -1,0 +1,36 @@
+# UTF-8
+#
+# PyInstaller Windows Version Info for zapret++.exe
+# Proper PE version metadata reduces antivirus false positives.
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 1, 0, 0),
+    prodvers=(1, 1, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          u'040904B0',
+          [
+            StringStruct(u'CompanyName', u'zapret++ Project'),
+            StringStruct(u'FileDescription', u'zapret++ Network & VPN Tunnel Manager'),
+            StringStruct(u'FileVersion', u'1.1.0.0'),
+            StringStruct(u'InternalName', u'zapret++'),
+            StringStruct(u'LegalCopyright', u'Copyright (c) 2026 @bpm500'),
+            StringStruct(u'OriginalFilename', u'zapret++.exe'),
+            StringStruct(u'ProductName', u'zapret++'),
+            StringStruct(u'ProductVersion', u'1.1.0.0')
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct(u'Translation', [1033, 1200])])
+  ]
+)

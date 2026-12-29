@@ -1,0 +1,12 @@
+[package]
+name = "rust-tunnel"
+version = "1.0.0"
+edition = "2021"
+description = "Autonomous Xray-core VPN tunnel controller for zapret++ (VLESS / Reality / Trojan)"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

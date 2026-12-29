@@ -50,6 +50,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -88,13 +89,21 @@ from tg_proxy_service import (
     default_tg_config,
     validate_tg_settings,
 )
+from vpn_service import (
+    RustTunnelManager,
+    VpnConnectWorker,
+    VpnFetchSubWorker,
+    VpnImportWorker,
+    VpnPingWorker,
+)
+from vpn_ui import ManualImportDialog, VpnConfigPanel, VpnSettingsPage, VpnTunnelPage
 
 # ══════════════════════════════════════════════════════════════════
 #  CONSTANTS
 # ══════════════════════════════════════════════════════════════════
 
 APP_NAME = "zapret++"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.1.0"
 WINDOW_W, WINDOW_H = 800, 600  # 4:3
 
 # ══════════════════════════════════════════════════════════════════
@@ -232,6 +241,22 @@ def _kill_winws():
                         pass
     except Exception:
         pass
+
+
+def _stop_windivert():
+    """Stop winws/winws2 processes and WinDivert driver service (leaves tg-ws-proxy intact)."""
+    _kill_winws()
+    for svc in ("WinDivert", "WinDivert14"):
+        try:
+            subprocess.run(
+                ["sc", "stop", svc],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except Exception:
+            pass
 
 
 def _is_winws_running() -> bool:
@@ -1084,6 +1109,35 @@ QCheckBox::indicator:checked {{
 }}
 QCheckBox:hover {{
     color: {accent};
+}}
+
+/* ── RadioButton ── */
+QRadioButton {{
+    color: {txt_primary};
+    font-size: 12px;
+    spacing: 8px;
+    background: transparent;
+    border: none;
+}}
+QRadioButton:hover {{
+    color: {accent};
+}}
+QRadioButton::indicator {{
+    width: 14px;
+    height: 14px;
+    border-radius: 9px;
+    border: 2px solid {border_light};
+    background: {bg_card};
+}}
+QRadioButton::indicator:hover {{
+    border-color: {accent};
+}}
+QRadioButton::indicator:checked {{
+    width: 8px;
+    height: 8px;
+    border-radius: 9px;
+    border: 5px solid {accent};
+    background: {bg_main};
 }}
 
 /* ── Console ── */
@@ -4312,6 +4366,22 @@ class MainWindow(QMainWindow):
         self._auto_start = False
         self._tg_auto_connect = False
         self._multi_ping = True
+        self._keep_windivert = False
+
+        # VPN mode state (Rust Xray engine in rust-tunnel/)
+        self._vpn_mode = False
+        self._vpn_connected = False
+        self._vpn_gen = 0
+        self._retired_threads: list[QThread] = []
+        self._vpn_manager = RustTunnelManager(self._app_dir, self._settings_dir)
+        self._vpn_reconnect_timer = QTimer(self)
+        self._vpn_reconnect_timer.setSingleShot(True)
+        self._vpn_reconnect_timer.timeout.connect(self._vpn_reconnect_now)
+        self._vpn_connect_worker: VpnConnectWorker | None = None
+        self._vpn_fetch_worker: VpnFetchSubWorker | None = None
+        self._vpn_import_worker: VpnImportWorker | None = None
+        self._vpn_fetch_queue: list[tuple[str, str]] = []
+        self._vpn_ping_worker: VpnPingWorker | None = None
 
         self._tg_manager = TgProxyManager.get(self._app_dir)
         self._tg_config = self._tg_manager.config
@@ -4326,7 +4396,17 @@ class MainWindow(QMainWindow):
         self._load_bat_files()
         self._setup_tray()
 
-        if _is_winws_running():
+        if self._vpn_mode:
+            self._apply_mode_ui()
+            st = self._vpn_manager.status()
+            if st.get("running"):
+                self._vpn_connected = True
+                self._power_btn.set_state(PowerButton.STATE_ON)
+                self._sync_ui()
+                self._log(f"Detected active VPN tunnel ({st.get('server_name') or 'xray'}).", "dim")
+            else:
+                self._log("Engine: VPN (rust-tunnel / xray)", "dim")
+        elif _is_winws_running():
             self._connected = True
             self._power_btn.set_state(PowerButton.STATE_ON)
             self._sync_ui()
@@ -4337,7 +4417,7 @@ class MainWindow(QMainWindow):
                 "dim",
             )
 
-        if self._auto_connect and self._current_bat:
+        if self._auto_connect and not self._vpn_mode and self._current_bat:
             QTimer.singleShot(1000, self._connect)
 
         if self._tg_auto_connect and not self._tg_manager.is_running():
@@ -4356,7 +4436,8 @@ class MainWindow(QMainWindow):
         """
         app_dir = self._app_dir
         skip = ("icons", "__pycache__", "build", "dist",
-                ".git", "venv", ".venv", "settings", "proxy", "scratch")
+                ".git", "venv", ".venv", "settings", "proxy", "scratch",
+                "rust-tunnel", "flags", "certs", "scripts")
 
         candidates: list[Path] = []
         if app_dir.exists():
@@ -4443,11 +4524,16 @@ class MainWindow(QMainWindow):
                 self._auto_start = d.get("auto_start", False)
                 self._tg_auto_connect = d.get("tg_auto_connect", False)
                 self._multi_ping = d.get("multi_ping", True)
+                self._keep_windivert = bool(d.get("keep_windivert", False))
                 pref_raw = d.get("preferred_engine")
-                if pref_raw in ("winws2", 2, "2"):
+                if pref_raw == "vpn":
+                    self._vpn_mode = True
+                elif pref_raw in ("winws2", 2, "2"):
                     self._preferred_engine = 2
+                    self._vpn_mode = False
                 elif pref_raw in ("winws", 1, "1"):
                     self._preferred_engine = 1
+                    self._vpn_mode = False
                 if self._preferred_engine in self._zapret_engines:
                     self._zapret_dir = self._zapret_engines[self._preferred_engine]
                     self._engine_version = self._preferred_engine
@@ -4473,7 +4559,8 @@ class MainWindow(QMainWindow):
                     "auto_start": self._auto_start,
                     "tg_auto_connect": self._tg_auto_connect,
                     "multi_ping": self._multi_ping,
-                    "preferred_engine": "winws2" if self._engine_version == 2 else "winws",
+                    "keep_windivert": self._keep_windivert,
+                    "preferred_engine": "vpn" if self._vpn_mode else ("winws2" if self._engine_version == 2 else "winws"),
                 }, ensure_ascii=False, indent=2),
                 encoding="utf-8"
             )
@@ -4542,6 +4629,12 @@ class MainWindow(QMainWindow):
         self._pg_connect = self._build_connect_page()
         self._pg_create = self._build_create_page()
         self._pg_test = self._build_test_page()
+        self._pg_vpn_settings = VpnSettingsPage(self._vpn_manager, ToggleSwitch)
+        self._pg_vpn_settings.apply_theme(self._color1, self._color2, self._text_color)
+        self._pg_vpn_settings.settings_changed.connect(self._on_vpn_settings_changed)
+        self._pg_vpn_tunnel = VpnTunnelPage(self._vpn_manager)
+        self._pg_vpn_tunnel.apply_theme(self._color1, self._color2, self._text_color)
+        self._pg_vpn_tunnel.tunnel_changed.connect(self._on_vpn_tunnel_changed)
         self._pg_utils = self._build_utils_page()
         self._pg_app_settings = self._build_app_settings_page()
         self._pg_app_settings.setVisible(False)
@@ -4549,6 +4642,8 @@ class MainWindow(QMainWindow):
         vlay.addWidget(self._pg_connect, 1)
         vlay.addWidget(self._pg_create, 1)
         vlay.addWidget(self._pg_test, 1)
+        vlay.addWidget(self._pg_vpn_settings, 1)
+        vlay.addWidget(self._pg_vpn_tunnel, 1)
         vlay.addWidget(self._pg_utils, 1)
         vlay.addWidget(self._pg_app_settings, 1)
 
@@ -4572,8 +4667,16 @@ class MainWindow(QMainWindow):
         self._pg_app_settings.setVisible(False)
         self._tab_bar.setVisible(True)
         self._pg_connect.setVisible(idx == 0)
-        self._pg_create.setVisible(idx == 1)
-        self._pg_test.setVisible(idx == 2)
+        if self._vpn_mode:
+            self._pg_create.setVisible(False)
+            self._pg_test.setVisible(False)
+            self._pg_vpn_settings.setVisible(idx == 1)
+            self._pg_vpn_tunnel.setVisible(idx == 2)
+        else:
+            self._pg_vpn_settings.setVisible(False)
+            self._pg_vpn_tunnel.setVisible(False)
+            self._pg_create.setVisible(idx == 1)
+            self._pg_test.setVisible(idx == 2)
         self._pg_utils.setVisible(idx == 3)
         for i, b in enumerate([self._tab_connect, self._tab_create, self._tab_test, self._tab_utils]):
             b.setProperty("active", "true" if i == idx else "false")
@@ -4586,6 +4689,8 @@ class MainWindow(QMainWindow):
         self._pg_connect.setVisible(False)
         self._pg_create.setVisible(False)
         self._pg_test.setVisible(False)
+        self._pg_vpn_settings.setVisible(False)
+        self._pg_vpn_tunnel.setVisible(False)
         self._pg_utils.setVisible(False)
         self._pg_app_settings.setVisible(True)
         self._about_click_count = 0
@@ -4611,11 +4716,19 @@ class MainWindow(QMainWindow):
         hlay = QHBoxLayout(w)
         hlay.setContentsMargins(0, 0, 0, 0)
         hlay.setSpacing(0)
+        self._connect_hlay = hlay
 
-        # ── Left panel: config list ──
+        # ── Left panel: config list (zapret) or Happ-style subscriptions (VPN) ──
         left = QWidget()
         left.setObjectName("panelLeft")
-        left_lay = QVBoxLayout(left)
+        self._connect_left = left
+        left_outer = QVBoxLayout(left)
+        left_outer.setContentsMargins(0, 0, 0, 0)
+        left_outer.setSpacing(0)
+
+        self._zapret_left_box = QWidget()
+        self._zapret_left_box.setObjectName("panelLeft")
+        left_lay = QVBoxLayout(self._zapret_left_box)
         left_lay.setContentsMargins(14, 14, 14, 14)
         left_lay.setSpacing(8)
 
@@ -4629,13 +4742,34 @@ class MainWindow(QMainWindow):
         self._config_list.customContextMenuRequested.connect(self._on_config_context_menu)
         left_lay.addWidget(self._config_list, 1)
 
+        self._vpn_config_panel = VpnConfigPanel(self._vpn_manager)
+        self._vpn_config_panel.apply_theme(self._color1, self._color2, self._text_color)
+        self._vpn_config_panel.node_selected.connect(self._on_vpn_node_selected)
+        self._vpn_config_panel.refresh_sub_requested.connect(self._vpn_refresh_sub)
+        self._vpn_config_panel.ping_sub_requested.connect(self._vpn_ping_sub)
+        self._vpn_config_panel.paste_clipboard_requested.connect(self._vpn_paste_from_clipboard)
+        self._vpn_config_panel.add_sub_requested.connect(self._vpn_add_subscription_dialog)
+        self._vpn_config_panel.add_manual_requested.connect(self._vpn_add_manual_dialog)
+        self._vpn_config_panel.import_file_requested.connect(self._vpn_import_from_file)
+        self._vpn_config_panel.node_deleted.connect(self._vpn_delete_node)
+        self._vpn_config_panel.sub_deleted.connect(self._vpn_delete_sub)
+        self._vpn_config_panel.sub_renamed.connect(self._vpn_rename_sub)
+        self._vpn_config_panel.sub_url_edited.connect(self._vpn_edit_sub_url)
+        self._vpn_config_panel.log_sig.connect(self._log)
+        self._vpn_config_panel.setVisible(False)
+
+        left_outer.addWidget(self._zapret_left_box, 1)
+        left_outer.addWidget(self._vpn_config_panel, 1)
+
         hlay.addWidget(left, 38)
 
         # ── Right panel: power button + status ──
         right = QWidget()
         right.setObjectName("panelRight")
+        self._connect_right = right
         right_lay = QVBoxLayout(right)
-        right_lay.setContentsMargins(24, 20, 24, 20)
+        right_lay.setContentsMargins(16, 20, 16, 20)
+        self._connect_right_lay = right_lay
         right_lay.setSpacing(0)
         right_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
@@ -4678,6 +4812,7 @@ class MainWindow(QMainWindow):
 
         chk_row = QHBoxLayout()
         chk_row.setSpacing(12)
+        self._chk_row = chk_row
         self._chk_autostart = QCheckBox("Autostart")
         self._chk_autostart.setChecked(self._auto_start)
         self._chk_autostart.toggled.connect(self._on_autostart_changed)
@@ -5595,6 +5730,36 @@ class MainWindow(QMainWindow):
         mp_lay.addWidget(mp_desc)
         vlay.addWidget(mp_box)
 
+        wd_box = QWidget()
+        wd_lay = QVBoxLayout(wd_box)
+        wd_lay.setContentsMargins(0, 0, 0, 0)
+        wd_lay.setSpacing(6)
+
+        wd_top = QHBoxLayout()
+        wd_top.setSpacing(14)
+
+        wd_title = QLabel("Do not turn off windiwert")
+        wd_title.setStyleSheet("font-size: 13px; font-weight: 600; background: transparent; min-width: 175px;")
+
+        self._switch_keep_windivert = ToggleSwitch(checked=self._keep_windivert)
+        self._switch_keep_windivert.set_colors(self._color2, self._color1)
+        self._switch_keep_windivert.toggled.connect(self._on_keep_windivert_toggled)
+
+        self._lbl_keep_windivert_state = QLabel("Enabled" if self._keep_windivert else "Disabled")
+        self._lbl_keep_windivert_state.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
+
+        wd_top.addWidget(wd_title)
+        wd_top.addWidget(self._switch_keep_windivert)
+        wd_top.addWidget(self._lbl_keep_windivert_state)
+        wd_top.addStretch()
+        wd_lay.addLayout(wd_top)
+
+        wd_desc = QLabel("When switching to VPN mode, keep WinDivert/winws running (tg-ws-proxy always stays on).")
+        wd_desc.setWordWrap(True)
+        wd_desc.setObjectName("infoLbl")
+        wd_lay.addWidget(wd_desc)
+        vlay.addWidget(wd_box)
+
         vlay.addStretch()
         return w
 
@@ -6140,10 +6305,18 @@ class MainWindow(QMainWindow):
             self._wallpaper_widget.set_base_color(self._color1)
         if hasattr(self, "_switch_multi_ping"):
             self._switch_multi_ping.set_colors(self._color2, self._color1)
+        if hasattr(self, "_switch_keep_windivert"):
+            self._switch_keep_windivert.set_colors(self._color2, self._color1)
         if hasattr(self, "_switch_check_update"):
             self._switch_check_update.set_colors(self._color2, self._color1)
         if hasattr(self, "_switch_auto_download"):
             self._switch_auto_download.set_colors(self._color2, self._color1)
+        if hasattr(self, "_vpn_config_panel"):
+            self._vpn_config_panel.apply_theme(self._color1, self._color2, self._text_color)
+        if hasattr(self, "_pg_vpn_settings"):
+            self._pg_vpn_settings.apply_theme(self._color1, self._color2, self._text_color)
+        if hasattr(self, "_pg_vpn_tunnel"):
+            self._pg_vpn_tunnel.apply_theme(self._color1, self._color2, self._text_color)
         if hasattr(self, "_power_btn") and hasattr(self._power_btn, "set_theme"):
             self._power_btn.set_theme(self._color1, self._color2)
         if hasattr(self, "_lbl_about_github"):
@@ -6822,14 +6995,20 @@ class MainWindow(QMainWindow):
             self._connect_worker.wait(500)
         if hasattr(self, "_tg_manager"):
             self._tg_manager.stop()
+        # ALWAYS guarantee VPN core & Windows system proxy are stopped on app exit
+        self._stop_vpn_workers()
+        if hasattr(self, "_vpn_manager"):
+            self._vpn_manager.disconnect()
+        self._vpn_connected = False
         self._disconnect()
         self._tray.hide()
         QApplication.quit()
 
     def _refresh_tray(self):
-        self._act_conn.setVisible(not self._connected)
-        self._act_disc.setVisible(self._connected)
-        self._tray.setIcon(_make_tray_icon(self._connected))
+        active = self._vpn_connected if self._vpn_mode else self._connected
+        self._act_conn.setVisible(not active)
+        self._act_disc.setVisible(active)
+        self._tray.setIcon(_make_tray_icon(active))
         if hasattr(self, "_act_tg_on") and hasattr(self, "_act_tg_off") and hasattr(self, "_tg_manager"):
             is_tg = self._tg_manager.is_running()
             self._act_tg_on.setVisible(not is_tg)
@@ -7011,26 +7190,70 @@ class MainWindow(QMainWindow):
     def _update_engine_btn(self):
         if not hasattr(self, "_btn_engine"):
             return
-        eng_text = "winws2" if self._engine_version == 2 else "winws"
-        self._btn_engine.setText(eng_text)
-        if len(getattr(self, "_zapret_engines", {})) >= 2:
-            self._btn_engine.setToolTip("Click to switch core (winws / winws2)")
+        if self._vpn_mode:
+            self._btn_engine.setText("VPN")
+            self._btn_engine.setToolTip("Click to switch core (VPN / winws2 / winws)")
         else:
-            self._btn_engine.setToolTip(f"Active core: {eng_text}")
+            eng_text = "winws2" if self._engine_version == 2 else "winws"
+            self._btn_engine.setText(eng_text)
+            self._btn_engine.setToolTip("Click to switch core (VPN / winws2 / winws)")
+
+    def _apply_mode_ui(self, rebuild_vpn_list: bool = False):
+        """Dynamically switch tabs, Connect left panel, and width between Zapret and VPN modes."""
+        if self._vpn_mode:
+            self._tab_create.setText("Settings")
+            self._tab_test.setText("Tunnel")
+            self._zapret_left_box.setVisible(False)
+            self._vpn_config_panel.setVisible(True)
+            # Slightly widen left panel closer to Options (just a couple px gap)
+            self._connect_hlay.setStretch(0, 43)
+            self._connect_hlay.setStretch(1, 57)
+            self._connect_right_lay.setContentsMargins(8, 20, 10, 20)
+            if hasattr(self, "_chk_row"):
+                self._chk_row.setSpacing(8)
+            if rebuild_vpn_list:
+                self._vpn_config_panel.rebuild()
+            self._update_vpn_selected_label()
+            self._power_btn.set_state(
+                PowerButton.STATE_ON if self._vpn_connected else PowerButton.STATE_OFF
+            )
+        else:
+            self._tab_create.setText("Create")
+            self._tab_test.setText("Test")
+            self._vpn_config_panel.setVisible(False)
+            self._zapret_left_box.setVisible(True)
+            self._connect_hlay.setStretch(0, 38)
+            self._connect_hlay.setStretch(1, 62)
+            self._connect_right_lay.setContentsMargins(24, 20, 24, 20)
+            if hasattr(self, "_chk_row"):
+                self._chk_row.setSpacing(12)
+            self._power_btn.set_state(
+                PowerButton.STATE_ON if self._connected else PowerButton.STATE_OFF
+            )
+            self._update_selected_label()
+        self._update_engine_btn()
+        self._sync_ui()
+        # Keep currently active tab index aligned with mode
+        self._switch(0)
 
     def _on_engine_btn_clicked(self):
         self._zapret_engines = self._discover_zapret_dirs()
         self._update_engine_btn()
-        if len(self._zapret_engines) < 2:
-            return
         menu = QMenu(self)
         menu.setStyleSheet(self._current_stylesheet)
         menu.setMinimumWidth(self._btn_engine.width())
+
+        # VPN option is ALWAYS available in the engine menu
+        vpn_prefix = "● " if self._vpn_mode else "○ "
+        act_vpn = QAction(f"{vpn_prefix}VPN", self)
+        act_vpn.triggered.connect(self._switch_to_vpn)
+        menu.addAction(act_vpn)
+
         for ver in (2, 1):
             if ver not in self._zapret_engines:
                 continue
             name = "winws2" if ver == 2 else "winws"
-            prefix = "● " if ver == self._engine_version else "○ "
+            prefix = "● " if (not self._vpn_mode and ver == self._engine_version) else "○ "
             act = QAction(f"{prefix}{name}", self)
             act.triggered.connect(lambda _chk=False, v=ver: self._switch_engine(v))
             menu.addAction(act)
@@ -7039,17 +7262,43 @@ class MainWindow(QMainWindow):
         popup_pos = self._btn_engine.mapToGlobal(QPoint(0, -sz.height() - 4))
         menu.exec(popup_pos)
 
+    def _switch_to_vpn(self):
+        if self._vpn_mode:
+            return
+        # Stop WinDivert/winws asynchronously so UI never freezes (tg-ws-proxy stays alive!)
+        if not self._keep_windivert:
+            self._connected = False
+            threading.Thread(target=_stop_windivert, daemon=True).start()
+            self._log("Stopping WinDivert/winws before switching to VPN (tg-ws-proxy kept alive).", "dim")
+        else:
+            self._log("Keeping WinDivert/winws active per Settings -> Options.", "dim")
+
+        self._vpn_mode = True
+        self._apply_mode_ui(rebuild_vpn_list=False)
+        self._save_settings()
+        self._log("Switched core to VPN (rust-tunnel / xray).", "white")
+
     def _switch_engine(self, target_engine: int):
         self._zapret_engines = self._discover_zapret_dirs()
         if target_engine not in self._zapret_engines:
             return
-        # Always stop active/pending winws process and reset power state cleanly
+        was_vpn = self._vpn_mode
+        if was_vpn:
+            # Guaranteed async VPN shutdown + network restore with zero UI freeze
+            self._vpn_disconnect_async()
+            self._vpn_mode = False
+        # Always stop active/pending winws process when switching between winws/winws2
         if (
-            self._connected
-            or self._power_btn.state != PowerButton.STATE_OFF
-            or _is_winws_running()
+            (not was_vpn)
+            and (
+                self._connected
+                or self._power_btn.state != PowerButton.STATE_OFF
+                or _is_winws_running()
+            )
         ):
             self._disconnect()
+        elif was_vpn and _is_winws_running():
+            self._connected = True
 
         self._zapret_dir = self._zapret_engines[target_engine]
         self._engine_version = target_engine
@@ -7061,6 +7310,8 @@ class MainWindow(QMainWindow):
         self._bat_ranks = {}
         self._current_bat = None
         self._load_bat_files()
+        if was_vpn:
+            self._apply_mode_ui()
         self._update_engine_btn()
         self._refresh_statusbar()
         self._save_settings()
@@ -7128,10 +7379,358 @@ class MainWindow(QMainWindow):
     # ── Connection (with pending state) ───────────────────────────
 
     def _toggle_connection(self):
+        if self._vpn_mode:
+            if self._vpn_connected:
+                self._vpn_disconnect_async()
+            elif self._power_btn.state != PowerButton.STATE_PENDING:
+                self._vpn_connect()
+            return
         if self._connected:
             self._disconnect()
         elif self._power_btn.state != PowerButton.STATE_PENDING:
             self._connect()
+
+    # ── VPN actions (Rust / Xray engine) ──────────────────────────
+
+    def _update_vpn_selected_label(self):
+        _, node = self._vpn_manager.get_selected_node()
+        if node:
+            sub_txt = node.get("subtitle") or ""
+            self._selected_lbl.setText(f"{node.get('name', '')}  ·  {sub_txt}" if sub_txt else node.get("name", ""))
+        else:
+            self._selected_lbl.setText("No VPN server selected")
+
+    def _on_vpn_node_selected(self, node: dict):
+        self._update_vpn_selected_label()
+        if self._vpn_connected:
+            self._vpn_connect()
+
+    def _vpn_connect(self, clean_restart: bool = False):
+        _, node = self._vpn_manager.get_selected_node()
+        if not node:
+            self._set_status("No server selected", "#777")
+            self._log("Select or add a VPN server first.", "white")
+            return
+        self._stop_vpn_workers()
+        self._vpn_connected = False
+        self._vpn_gen += 1
+        self._power_btn.set_state(PowerButton.STATE_PENDING)
+        self._set_status("Connecting...", "#888")
+        self._sync_ui()
+        self._set_status("Connecting...", "#888")
+        self._log(f"VPN connecting: {node.get('name', '')}...", "dim")
+        w = VpnConnectWorker(self._vpn_manager, node, clean_restart=clean_restart)
+        self._vpn_connect_worker = w
+        w.finished_sig.connect(self._on_vpn_connect_finished)
+        w.finished.connect(self._on_any_vpn_thread_finished)
+        w.start()
+
+    def _on_vpn_connect_finished(self, res: dict):
+        sender = self.sender()
+        if sender is not None and sender is not self._vpn_connect_worker:
+            return
+        self._vpn_connect_worker = None
+        if not self._vpn_mode:
+            return
+        if res.get("ok"):
+            self._vpn_connected = True
+            self._power_btn.set_state(PowerButton.STATE_ON)
+            self._sync_ui()
+            mode_note = res.get("tunnel_mode", "default")
+            if mode_note in ("bypass", "selected") and not res.get("wintun_found"):
+                self._log(
+                    f"VPN connected: {res.get('server_name')} (SOCKS:{res.get('socks_port')} / HTTP:{res.get('http_port')}). "
+                    "Note: per-app TUN routing requires wintun.dll in rust-tunnel/.",
+                    "white",
+                )
+            else:
+                self._log(
+                    f"VPN connected: {res.get('server_name')} (SOCKS:{res.get('socks_port')} / HTTP:{res.get('http_port')}).",
+                    "white",
+                )
+        else:
+            self._vpn_connected = False
+            self._power_btn.set_state(PowerButton.STATE_OFF)
+            self._sync_ui()
+            self._set_status("Connection failed", "#777")
+            self._log(f"VPN error: {res.get('error', 'unknown')}", "white")
+
+    def _on_any_vpn_thread_finished(self):
+        th = self.sender()
+        if th is not None:
+            self._cleanup_retired_thread(th)
+
+    def _cleanup_retired_thread(self, th):
+        if th in self._retired_threads:
+            self._retired_threads.remove(th)
+        if getattr(self, "_vpn_connect_worker", None) is th:
+            self._vpn_connect_worker = None
+        if getattr(self, "_vpn_ping_worker", None) is th:
+            self._vpn_ping_worker = None
+        if getattr(self, "_vpn_fetch_worker", None) is th:
+            self._vpn_fetch_worker = None
+        if getattr(self, "_vpn_import_worker", None) is th:
+            self._vpn_import_worker = None
+
+    def _retire_thread(self, th: QThread | None):
+        if th is None:
+            return
+        if th.isRunning():
+            # NEVER drop the last Python reference to a running QThread (causes hard C++ abort!)
+            if th not in self._retired_threads:
+                self._retired_threads.append(th)
+            th.finished.connect(self._on_any_vpn_thread_finished)
+
+    def _stop_vpn_workers(self):
+        self._vpn_gen += 1
+        if hasattr(self, "_vpn_reconnect_timer"):
+            self._vpn_reconnect_timer.stop()
+        pw = getattr(self, "_vpn_ping_worker", None)
+        if pw is not None:
+            self._vpn_ping_worker = None
+            try:
+                pw.stop()
+            except Exception:
+                pass
+            self._retire_thread(pw)
+        cw = getattr(self, "_vpn_connect_worker", None)
+        if cw is not None:
+            self._vpn_connect_worker = None
+            self._retire_thread(cw)
+        fw = getattr(self, "_vpn_fetch_worker", None)
+        if fw is not None:
+            self._vpn_fetch_worker = None
+            self._retire_thread(fw)
+        iw = getattr(self, "_vpn_import_worker", None)
+        if iw is not None:
+            self._vpn_import_worker = None
+            self._retire_thread(iw)
+        self._vpn_fetch_queue.clear()
+
+    def _vpn_disconnect_async(self):
+        self._stop_vpn_workers()
+        self._vpn_connected = False
+        self._power_btn.set_state(PowerButton.STATE_OFF)
+        self._sync_ui()
+
+        def _bg():
+            try:
+                self._vpn_manager.disconnect()
+                self._bg_log_signal.emit("VPN disconnected & network restored.", "dim")
+            except Exception as e:
+                self._bg_log_signal.emit(f"VPN disconnect error: {e}", "dim")
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _vpn_disconnect(self):
+        self._stop_vpn_workers()
+        self._vpn_manager.disconnect()
+        self._vpn_connected = False
+        self._power_btn.set_state(PowerButton.STATE_OFF)
+        self._sync_ui()
+        self._log("VPN disconnected & network restored.", "dim")
+
+    def _vpn_add_subscription_dialog(self):
+        url, ok = QInputDialog.getText(self, "Добавить VPN подписку", "URL подписки (https://...):")
+        if not ok or not url.strip():
+            return
+        self._vpn_import_text(url.strip())
+
+    def _vpn_add_manual_dialog(self):
+        dlg = ManualImportDialog(self._current_stylesheet, self)
+        if dlg.exec() and dlg.text_value:
+            self._vpn_import_text(dlg.text_value)
+
+    def _vpn_paste_from_clipboard(self):
+        txt = (QApplication.clipboard().text() or "").strip()
+        if not txt:
+            self._log("Clipboard is empty.", "dim")
+            return
+        self._vpn_import_text(txt)
+
+    def _vpn_import_from_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Импорт конфига или подписки",
+            "",
+            "VPN configs (*.json *.txt *.conf);;All files (*.*)",
+        )
+        if not path:
+            return
+        try:
+            content = Path(path).read_text(encoding="utf-8", errors="replace").strip()
+        except Exception as e:
+            self._log(f"Failed reading file: {e}", "white")
+            return
+        if content:
+            self._vpn_import_text(content)
+
+    def _vpn_import_text(self, raw_text: str):
+        self._log("Importing VPN config...", "dim")
+        self._vpn_import_worker = VpnImportWorker(self._vpn_manager, raw_text)
+        self._vpn_import_worker.finished_sig.connect(self._on_vpn_import_finished)
+        self._vpn_import_worker.start()
+
+    def _on_vpn_import_finished(self, res: dict, raw_text: str):
+        self._vpn_import_worker = None
+        if not res.get("ok"):
+            self._log(f"Import failed: {res.get('error', 'unknown')}", "white")
+            return
+        kind = res.get("kind")
+        if kind == "subscription":
+            url = raw_text.strip()
+            sub = self._vpn_manager.apply_fetched_sub(res, url, None)
+            self._vpn_config_panel.rebuild()
+            self._update_vpn_selected_label()
+            self._log(
+                f"Subscription added: {sub.get('title')} ({len(sub.get('nodes', []))} servers).",
+                "white",
+            )
+            if res.get("warning"):
+                self._log(f"Warning: {res['warning']}", "dim")
+        else:
+            nodes = res.get("nodes", [])
+            added = self._vpn_manager.add_manual_nodes(nodes)
+            self._vpn_config_panel.rebuild()
+            self._update_vpn_selected_label()
+            self._log(f"Imported {len(added)} server(s) into settings/vpn.json.", "white")
+
+    def _vpn_refresh_sub(self, sub_id: str):
+        if sub_id:
+            for s in self._vpn_manager.subscriptions:
+                if s.get("id") == sub_id and s.get("url"):
+                    self._vpn_fetch_sub_url(s["url"], sub_id)
+                    return
+        else:
+            targets = [
+                (s["url"], s["id"])
+                for s in self._vpn_manager.subscriptions
+                if not s.get("is_manual") and s.get("url")
+            ]
+            if not targets:
+                return
+            self._vpn_fetch_queue = targets[1:]
+            self._vpn_fetch_sub_url(targets[0][0], targets[0][1])
+
+    def _vpn_fetch_sub_url(self, url: str, existing_sub_id: str):
+        self._log(f"Updating subscription: {url[:60]}...", "dim")
+        self._vpn_fetch_worker = VpnFetchSubWorker(self._vpn_manager, url, existing_sub_id)
+        self._vpn_fetch_worker.finished_sig.connect(self._on_vpn_fetch_finished)
+        self._vpn_fetch_worker.start()
+
+    def _on_vpn_fetch_finished(self, res: dict, url: str, existing_sub_id: str):
+        self._vpn_fetch_worker = None
+        if not res.get("ok"):
+            self._log(f"Subscription update failed: {res.get('error', 'unknown')}", "white")
+        else:
+            sub = self._vpn_manager.apply_fetched_sub(res, url, existing_sub_id or None)
+            self._vpn_config_panel.rebuild()
+            self._update_vpn_selected_label()
+            self._log(
+                f"Subscription updated: {sub.get('title')} ({len(sub.get('nodes', []))} servers).",
+                "white",
+            )
+            if res.get("warning"):
+                self._log(f"Warning: {res['warning']}", "dim")
+        if self._vpn_fetch_queue:
+            next_url, next_id = self._vpn_fetch_queue.pop(0)
+            self._vpn_fetch_sub_url(next_url, next_id)
+
+    def _vpn_ping_sub(self, sub_id: str):
+        pw = getattr(self, "_vpn_ping_worker", None)
+        if pw is not None:
+            self._vpn_ping_worker = None
+            try:
+                pw.stop()
+            except Exception:
+                pass
+            self._retire_thread(pw)
+        nodes = []
+        for s in self._vpn_manager.subscriptions:
+            if not sub_id or s.get("id") == sub_id:
+                nodes.extend(s.get("nodes", []))
+        if not nodes:
+            self._log("No VPN servers to ping.", "dim")
+            return
+        if hasattr(self, "_vpn_config_panel"):
+            self._vpn_config_panel.mark_pinging([n.get("id", "") for n in nodes])
+        self._log(f"Pinging {len(nodes)} server(s) via {self._vpn_manager.settings.get('ping_type', 'get').upper()}...", "dim")
+        w = VpnPingWorker(self._vpn_manager, nodes)
+        w.result_sig.connect(self._on_vpn_ping_result)
+        w.done_sig.connect(self._on_vpn_ping_done)
+        w.finished.connect(self._on_any_vpn_thread_finished)
+        self._vpn_ping_worker = w
+        w.start()
+
+    def _on_vpn_ping_result(self, nid: str, ok: bool, ms: int, _err: str):
+        if hasattr(self, "_vpn_config_panel"):
+            self._vpn_config_panel.update_ping_result(nid, ok, ms)
+
+    def _on_vpn_ping_done(self, ok_c: int, total: int):
+        self._log(f"Ping done: {ok_c}/{total} reachable.", "dim")
+
+    def _vpn_delete_node(self, sub_id: str, node_id: str):
+        for s in self._vpn_manager.subscriptions:
+            if s.get("id") == sub_id:
+                s["nodes"] = [n for n in s.get("nodes", []) if n.get("id") != node_id]
+                break
+        if self._vpn_manager.selected_node_id == node_id:
+            self._vpn_manager.selected_node_id = None
+        self._vpn_manager.save_subscriptions()
+        self._vpn_config_panel.rebuild()
+        self._update_vpn_selected_label()
+
+    def _vpn_delete_sub(self, sub_id: str):
+        self._vpn_manager.subscriptions = [
+            s for s in self._vpn_manager.subscriptions if s.get("id") != sub_id
+        ]
+        if self._vpn_manager.selected_sub_id == sub_id:
+            self._vpn_manager.selected_sub_id = None
+            self._vpn_manager.selected_node_id = None
+        self._vpn_manager.save_subscriptions()
+        self._vpn_config_panel.rebuild()
+        self._update_vpn_selected_label()
+
+    def _vpn_rename_sub(self, sub_id: str, new_title: str):
+        for s in self._vpn_manager.subscriptions:
+            if s.get("id") == sub_id:
+                s["title"] = new_title
+                break
+        self._vpn_manager.save_subscriptions()
+        self._vpn_config_panel.rebuild()
+
+    def _vpn_edit_sub_url(self, sub_id: str, new_url: str):
+        for s in self._vpn_manager.subscriptions:
+            if s.get("id") == sub_id:
+                s["url"] = new_url
+                break
+        self._vpn_manager.save_subscriptions()
+        self._vpn_fetch_sub_url(new_url, sub_id)
+
+    def _on_vpn_settings_changed(self):
+        if hasattr(self, "_vpn_config_panel"):
+            self._vpn_config_panel.rebuild()
+        if self._vpn_connected:
+            self._log("VPN settings saved. Reconnect to apply changes.", "dim")
+
+    def _on_vpn_tunnel_changed(self):
+        if hasattr(self, "_pg_vpn_settings"):
+            self._pg_vpn_settings.refresh_tunnel_mode_label()
+        if self._vpn_mode and (self._vpn_connected or self._power_btn.state == PowerButton.STATE_PENDING):
+            self._vpn_reconnect_timer.start(150)
+
+    def _vpn_reconnect_now(self):
+        if self._vpn_mode and (self._vpn_connected or self._power_btn.state == PowerButton.STATE_PENDING):
+            mode = self._vpn_manager.tunnel.get("mode", "default")
+            self._log(f"Applying tunnel mode ({mode})...", "dim")
+            self._vpn_connect(clean_restart=True)
+
+    def _on_keep_windivert_toggled(self, checked: bool):
+        self._keep_windivert = checked
+        if hasattr(self, "_lbl_keep_windivert_state"):
+            self._lbl_keep_windivert_state.setText("Enabled" if checked else "Disabled")
+        self._save_settings()
+        self._log(f"Do not turn off windiwert: {'enabled' if checked else 'disabled'}", "dim")
 
     def _connect(self):
         if not self._current_bat:
@@ -7177,11 +7776,12 @@ class MainWindow(QMainWindow):
         self._log("Disconnected.", "dim")
 
     def _sync_ui(self):
+        active = self._vpn_connected if self._vpn_mode else self._connected
         c_conn = self._color2 if hasattr(self, "_color2") else "#ffffff"
         c_disc = _blend_color(self._text_color, self._color1, 0.45) if hasattr(self, "_text_color") and hasattr(self, "_color1") else "#777777"
         self._set_status(
-            "Connected" if self._connected else "Disconnected",
-            c_conn if self._connected else c_disc
+            "Connected" if active else "Disconnected",
+            c_conn if active else c_disc
         )
         self._refresh_tray()
         self._refresh_statusbar()
@@ -7193,15 +7793,17 @@ class MainWindow(QMainWindow):
         )
 
     def _refresh_statusbar(self):
-        dot = "●" if self._connected else "○"
-        state = "Connected" if self._connected else "Disconnected"
+        active = self._vpn_connected if self._vpn_mode else self._connected
+        dot = "●" if active else "○"
+        mode_tag = "VPN" if self._vpn_mode else ("winws2" if self._engine_version == 2 else "winws")
+        state = "Connected" if active else "Disconnected"
         admin = "Admin ✓" if is_admin() else "No admin"
-        self._status_bar.setText(f"  {dot} {state}   ·   {admin}   ·   {APP_NAME} v{APP_VERSION}   ·   @bpm500")
+        self._status_bar.setText(f"  {dot} {state} ({mode_tag})   ·   {admin}   ·   {APP_NAME} v{APP_VERSION}   ·   @bpm500")
         if hasattr(self, "_color1") and hasattr(self, "_text_color"):
             dark = _is_dark_color(self._color1)
             bg_bar = _blend_color(self._color1, "#000000" if dark else "#ffffff", 0.04)
             border_bar = _blend_color(self._color1, "#ffffff" if dark else "#000000", 0.12)
-            txt_bar = _blend_color(self._text_color, self._color1, 0.35 if self._connected else 0.65)
+            txt_bar = _blend_color(self._text_color, self._color1, 0.35 if active else 0.65)
             self._status_bar.setStyleSheet(
                 f"background: {bg_bar}; color: {txt_bar}; font-size: 11px; "
                 f"border-top: 1px solid {border_bar}; padding: 0 14px;"

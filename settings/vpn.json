@@ -1,0 +1,31 @@
+{
+  "settings": {
+    "fragment_enabled": true,
+    "fragment_type": "Xray",
+    "fragment_packets": "tlshello",
+    "fragment_length": "50-100",
+    "fragment_interval": "10-20",
+    "fragment_max_split": "100-200",
+    "noise_enabled": false,
+    "mux_enabled": false,
+    "preferred_ip": "IPv4",
+    "socks_port": 10808,
+    "http_port": 10809,
+    "listen_addr": "127.0.0.1",
+    "dns_server": "https://1.1.1.1/dns-query",
+    "system_proxy": true,
+    "tun_enabled": false,
+    "ping_type": "get",
+    "ping_proxy_mode": "default",
+    "ping_test_url": "https://www.gstatic.com/generate_204",
+    "ping_display": "time",
+    "ping_timeout_ms": 4000
+  },
+  "tunnel": {
+    "mode": "default",
+    "apps": []
+  },
+  "subscriptions": [],
+  "selected_sub_id": null,
+  "selected_node_id": null
+}

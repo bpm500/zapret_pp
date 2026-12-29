@@ -15,6 +15,8 @@ test_*.py
 build/
 dist/
 *.exe
+!rust-tunnel/rust-tunnel.exe
+!rust-tunnel/xray.exe
 
 # Rust VPN engine build output
 rust-tunnel/target/

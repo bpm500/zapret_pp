@@ -9,7 +9,17 @@ _opt_datas = [
     ('icons/on.png',      'icons'),
     ('icons/off.png',     'icons'),
     ('icons/pending.png', 'icons'),
+    ('flags',             'flags'),
 ]
+for _rt_asset in (
+    'rust-tunnel/rust-tunnel.exe',
+    'rust-tunnel/xray.exe',
+    'rust-tunnel/wintun.dll',
+    'rust-tunnel/geoip.dat',
+    'rust-tunnel/geosite.dat',
+):
+    if os.path.isfile(_rt_asset):
+        _opt_datas.append((_rt_asset, 'rust-tunnel'))
 _k = hashlib.sha256(b'zpp_about_res_v1').digest()
 _r = base64.b64decode('Cx1ROKhG9TA=')
 _opt_name = bytes(b ^ _k[i] for i, b in enumerate(_r)).decode('utf-8')
@@ -25,6 +35,8 @@ a = Analysis(
         # App modules
         'autostart',
         'tg_proxy_service',
+        'vpn_service',
+        'vpn_ui',
         # Embedded tg-ws-proxy
         'proxy',
         'proxy.tg_ws_proxy',
@@ -52,6 +64,7 @@ a = Analysis(
         'PyQt6.QtCore',
         'PyQt6.QtGui',
         'PyQt6.QtWidgets',
+        'PyQt6.QtSvg',
         'PyQt6.sip',
         # Network / ping
         'ping3',
@@ -107,7 +120,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,
@@ -117,5 +130,6 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon='icons/ico.ico',
+    version='version_info.txt',
     uac_admin=True,
 )
