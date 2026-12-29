@@ -16,6 +16,14 @@ build/
 dist/
 *.exe
 
+# Rust VPN engine build output
+rust-tunnel/target/
+
+# Generated caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
 # Environments
 .venv/
 venv/
